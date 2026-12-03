@@ -127,7 +127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Send encrypted authentication with admin license key - get admin tokens
     tracing::info!("Test 3: Sending encrypted authentication with admin license...");
     let admin_license_key = "b7f4c2e9-8d3a-4f1b-9e2c-5a6d7f8e9c1a-admin-bootstrap-key";
-    let auth_response = modules::auth::auth(&client, &mut crypto, admin_license_key).await?;
+    let auth_response = modules::auth::auth(&client, &mut crypto, admin_license_key, &machine_id).await?;
     let admin_access_token = auth_response.access_token.clone();
     let _admin_refresh_token = auth_response.refresh_token.clone();
     // Update session_id to admin access token for admin operations
@@ -154,7 +154,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tracing::info!("✅ Key exchange completed for user session");
                 
                 tracing::info!("Test 5.5: Logging in with user license...");
-                let user_auth_response = modules::auth::auth(&client, &mut crypto, lic_key).await?;
+                let user_auth_response = modules::auth::auth(&client, &mut crypto, lic_key, &machine_id).await?;
                 let access_token = user_auth_response.access_token.clone();
                 let refresh_token = user_auth_response.refresh_token.clone();
                 crypto.set_session_id(access_token.clone());  // Update session_id to permanent access token
@@ -229,7 +229,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("✅ Key exchange completed");
     
     tracing::info!("Test 7.6: Bootstrap admin authentication...");
-    let (admin_access_token, _admin_refresh_token) = modules::license::bootstrap_authenticate(&client, &crypto).await?;
+    let (admin_access_token, _admin_refresh_token) = modules::license::bootstrap_authenticate(&client, &crypto, &machine_id).await?;
     tracing::info!("✅ Admin session authenticated\n");
     
     // Update crypto to use admin access token

@@ -1,5 +1,8 @@
-use securo::client::crypto::{SecuroClient, EncryptedResponse};
+use securo::client::crypto::SecuroClient;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use securo::client::crypto::EncryptedResponse;
 
+#[cfg(target_os = "linux")]
 #[inline(always)]
 pub fn detect_from_procfs() -> bool {
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
@@ -32,24 +35,37 @@ pub fn get_machine_id() -> Result<String, Box<dyn std::error::Error>> {
         };
         Ok(machine_id)
     }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/sbin/ioreg")
+            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+            .output()?;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find(|l| l.contains("IOPlatformUUID"))
+            .and_then(|l| l.split('"').nth(3))
+            .map(str::to_string)
+            .ok_or_else(|| "IOPlatformUUID not found".into())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        Err("get_machine_id is not implemented for this platform".into())
+    }
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub async fn report_debugger_detection(
     client: &reqwest::Client,
     crypto: &SecuroClient,
-    hwid: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::warn!("Debugger detected! Reporting to server...");
     
     let session_id = crypto.get_session_id()
         .ok_or("Session ID not set")?;
-    
-    let payload = serde_json::json!({
-        "hwid": hwid
-    });
-    
-    let encrypted_req = crypto.encrypt_request(session_id, payload)?;
-    
+
+    // No hwid here: the server bans the machine bound to this session at auth time.
+    let encrypted_req = crypto.encrypt_request(session_id, serde_json::json!({}))?;
+
     let resp = client
         .post("https://127.0.0.1:8443/api/report")
         .json(&encrypted_req)
@@ -67,7 +83,18 @@ pub async fn report_debugger_detection(
     Ok(())
 }
 
+/// No detection method is wired up here yet: say so once rather than looping silently.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub async fn debugger_monitor_task(
+    _client: reqwest::Client,
+    _crypto: SecuroClient,
+    _hwid: String,
+) {
+    tracing::warn!("Debugger detection is not implemented on this platform - monitor disabled");
+}
+
 /// Background task to continuously monitor for debuggers
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub async fn debugger_monitor_task(
     client: reqwest::Client,
     crypto: SecuroClient,
@@ -84,7 +111,7 @@ pub async fn debugger_monitor_task(
                 tracing::warn!("Debugger detected via /proc/self/status!");
                 
                 // Report to server
-                if let Err(e) = report_debugger_detection(&client, &crypto, &hwid).await {
+                if let Err(e) = report_debugger_detection(&client, &crypto).await {
                     tracing::error!("Failed to report debugger: {}", e);
                 } else {
                     tracing::warn!("Machine ID {} has been banned by server", hwid);
@@ -100,7 +127,7 @@ pub async fn debugger_monitor_task(
                 tracing::warn!("Debugger detected via IsDebuggerPresent!");
                 
                 // Report to server
-                if let Err(e) = report_debugger_detection(&client, &crypto, &hwid).await {
+                if let Err(e) = report_debugger_detection(&client, &crypto).await {
                     tracing::error!("Failed to report debugger: {}", e);
                 } else {
                     tracing::warn!("Machine ID {} has been banned by server", hwid);

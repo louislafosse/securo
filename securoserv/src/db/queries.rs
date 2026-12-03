@@ -15,7 +15,6 @@ pub fn insert_session(db: &DbPool, session: Session) -> Result<(), Box<dyn std::
     Ok(())
 }
 
-#[allow(unused)]
 pub fn get_session_by_uuid(db: &DbPool, session_uuid: &str) -> Result<Option<Session>, Box<dyn std::error::Error>> {
     use diesel::query_dsl::QueryDsl;
     
@@ -95,6 +94,7 @@ pub fn is_entity_banned(db: &DbPool, banned_entity: &str) -> Result<bool, Box<dy
     let mut conn = db.lock().unwrap();
     let result = bans::table
         .filter(bans::banned_entity.eq(banned_entity))
+        .filter(bans::status.eq("active"))
         .first::<Ban>(&mut *conn)
         .optional()?;
     

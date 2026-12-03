@@ -22,6 +22,14 @@ impl SinglePinVerifier {
         let cert_der = CertificateDer::from_pem_slice(cert_pem)
             .expect("no certificate found in provided PEM");
 
+        // Loud if we silently fell back to whole-certificate hashing: the pin is then tied
+        // to the certificate, not the key, so rotating the certificate breaks pinning.
+        if extract_spki_from_der(cert_der.as_ref()).is_none() {
+            tracing::warn!(
+                "Could not parse SPKI from pinned certificate - falling back to full-certificate pinning"
+            );
+        }
+
         let expected_pin = spki_pin_from_der(cert_der.as_ref());
 
         Self { expected_pin }
@@ -205,14 +213,11 @@ fn verify_signature_with_ring(
         rustls::SignatureScheme::ECDSA_NISTP256_SHA256 => webpki::ring::ECDSA_P256_SHA256,
         rustls::SignatureScheme::ECDSA_NISTP384_SHA384 => webpki::ring::ECDSA_P384_SHA384,
         rustls::SignatureScheme::ED25519 => webpki::ring::ED25519,
-        // Note: RSA-PSS not directly supported in webpki-ring, would need raw ring APIs
-        // For now, reject these as they're not critical for certificate pinning
-        rustls::SignatureScheme::RSA_PSS_SHA256 |
-        rustls::SignatureScheme::RSA_PSS_SHA384 |
-        rustls::SignatureScheme::RSA_PSS_SHA512 => {
-            tracing::debug!("RSA-PSS signature schemes not supported via webpki, accepting due to certificate pinning");
-            return Ok(rustls::client::danger::HandshakeSignatureValid::assertion());
-        }
+        // TLS 1.3 forbids PKCS#1 v1.5 here (RFC 8446 4.2.3), so an RSA certificate always
+        // signs with RSA-PSS: these arms are the live path, never a corner case.
+        rustls::SignatureScheme::RSA_PSS_SHA256 => webpki::ring::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+        rustls::SignatureScheme::RSA_PSS_SHA384 => webpki::ring::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+        rustls::SignatureScheme::RSA_PSS_SHA512 => webpki::ring::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
         _ => {
             return Err(rustls::Error::General(
                 format!("Unsupported signature scheme: {:?}", dss.scheme)

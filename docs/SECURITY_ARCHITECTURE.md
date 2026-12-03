@@ -216,8 +216,12 @@ Shared Secret:
 ### Cryptographic Protections
 - **Server-Key Authentication in Stage 2**: `verifying_key_hmac` (Kyber-derived) authenticates `encrypted_verifying_key`
 - **MITM Hardening**: Client re-verifies Stage-1 signature after installing Stage-2 authenticated verifying key
-- **TLS Signature Verification**: Certificate signatures validated using webpki (defense-in-depth)
-- **Forward Secrecy**: Ephemeral X25519 keys per session (stored securely server-side, never transmitted)
+- **TLS Signature Verification**: Certificate signatures validated using webpki (ECDSA, Ed25519, RSA-PKCS#1 and RSA-PSS)
+- **Forward Secrecy**: Server ephemeral X25519 key per exchange, kept server-side and never transmitted.
+  The client side of that exchange is its *static* X25519 key, so forward secrecy holds only while
+  that key stays in memory for the lifetime of one `SecuroClient`. Persisting it to disk removes it.
+- **Directional Session Keys**: HKDF derives separate client->server and server->client keys, so a
+  server response cannot be replayed back to the server as a request
 - **Post-Quantum KEM**: Kyber-1024 for harvest-now-decrypt-later resilience
 - **End-to-End Session Encryption**: ChaCha20-Poly1305 (AEAD) with validated 12-byte nonces
 - **Cryptographic Session Binding**: stage_token + hybrid key derivation bind Stage 1, Stage 2, and session traffic
@@ -225,7 +229,8 @@ Shared Secret:
 ### Session Security
 - **Certificate Pinning**: Hardcoded certificate validation with full signature verification
 - **License-Based Access**: UUID tokens with expiration
-- **Dual-Ban System**: Ban by session_id OR machine_id
+- **Dual-Ban System**: Ban by session UUID OR machine_id, both bound to the session at
+  authentication time (a request body cannot nominate someone else's machine)
 - **Session Fixation Protection**: stage_token cryptographically binds Stage 1 & Stage 2 of key exchange
 - **Stage-2 Token Freshness**: stage_token older than 300 seconds is rejected
 - **Time-Windowed Nonce Cache**: 2-minute expiration window prevents replay attacks with automatic cleanup

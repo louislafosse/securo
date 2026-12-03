@@ -180,14 +180,17 @@ pub async fn auth(
     client: &reqwest::Client,
     crypto: &mut SecuroClient,
     license_key: &str,
+    hwid: &str,
 ) -> Result<AuthResponse, Box<dyn std::error::Error>> {
     tracing::info!("Sending encrypted authentication with license key");
     
     let session_id = crypto.get_session_id()
         .ok_or("Session ID not set")?;
     
+    // Bind this machine to the session once, here: later requests cannot change it.
     let auth_payload = serde_json::json!({
         "license_key": license_key,
+        "hwid": hwid,
     });
 
     let encrypted_req = crypto.encrypt_request(session_id, auth_payload)?;

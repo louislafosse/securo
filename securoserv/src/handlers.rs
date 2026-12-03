@@ -219,9 +219,13 @@ pub async fn check_license(
             }
         };
 
-        // Check if banned by session_id or hwid
-        let is_banned_session = db::is_entity_banned(&db, &session_id).unwrap_or_default();
-        
+        // Check if banned by session UUID or hwid. Keying on session_id (the access token)
+        // would never match: that token is reissued every 15 minutes.
+        let is_banned_session = match crypto.validate_access_token(&session_id) {
+            Ok(uuid) => db::is_entity_banned(&db, &uuid.to_string()).unwrap_or_default(),
+            Err(_) => return HttpResponse::Unauthorized().body("Invalid session"),
+        };
+
         let is_banned_hwid = db::is_entity_banned(&db, hwid).unwrap_or_default();
 
         if is_banned_session || is_banned_hwid {
@@ -268,7 +272,7 @@ pub async fn report(
     req: web::Bytes,
 ) -> HttpResponse {
     if let Ok(encrypted_req) = serde_json::from_slice::<EncryptedRequest>(&req) {
-        let (session_id, payload) = match crypto.decrypt_request(&encrypted_req) {
+        let (session_id, _payload) = match crypto.decrypt_request(&encrypted_req) {
             Ok(result) => result,
             Err(e) => {
                 tracing::error!("Failed to decrypt report request: {:?}", e);
@@ -277,64 +281,69 @@ pub async fn report(
             }
         };
 
-        let hwid = match payload.get("hwid").and_then(|v| v.as_str()) {
-            Some(h) => h,
-            None => {
-                let error_resp = serde_json::json!({"error": "hwid required"});
-                return match crypto.encrypt_response(&session_id, error_resp) {
-                    Ok(encrypted_err) => HttpResponse::BadRequest().json(encrypted_err),
-                    Err(_) => HttpResponse::BadRequest().body("hwid required"),
-                };
-            }
-        };
-
         // Get session UUID for audit/report tracking
         let reporter_uuid = match crypto.validate_access_token(&session_id) {
             Ok(uuid) => uuid.to_string(),
-            Err(_) => "unknown".to_string(),
+            Err(e) => {
+                tracing::warn!("Invalid access token in report: {:?}", e);
+                return HttpResponse::Unauthorized().body("Invalid session");
+            }
         };
 
-        // Ban by session_id
+        // A report only ever bans the caller's own machine. Taking the hwid from the
+        // request body would let any licensed client ban anyone else's machine.
+        let hwid = match db::get_session_by_uuid(&db, &reporter_uuid) {
+            Ok(Some(session)) => session.hardware_id,
+            Ok(None) => None,
+            Err(e) => {
+                tracing::error!("Failed to look up reporting session: {:?}", e);
+                None
+            }
+        };
+
+        // Ban by session UUID (the access token itself rotates every 15 minutes)
         let ban = Ban {
             id: Uuid::new_v4().to_string(),
-            banned_entity: session_id.to_string(),
+            banned_entity: reporter_uuid.clone(),
             ban_type: "session".to_string(),
             reason: "client-reported debugger".to_string(),
             created_at: Utc::now().timestamp(),
             banned_by: Some(reporter_uuid.clone()),
             reporter_session: Some(reporter_uuid.clone()),
-            reported_session: Some(session_id.clone()),
-            evidence: Some(format!("hwid: {}", hwid)),
+            reported_session: Some(reporter_uuid.clone()),
+            evidence: hwid.as_ref().map(|h| format!("hwid: {}", h)),
             status: "active".to_string(),
         };
         if let Err(e) = db::insert_ban(&db, ban) {
             tracing::error!("Failed to save ban to database: {:?}", e);
         }
-        
-        // Also ban by HWID
-        let hwid_ban = Ban {
-            id: Uuid::new_v4().to_string(),
-            banned_entity: hwid.to_string(),
-            ban_type: "hardware".to_string(),
-            reason: "client-reported debugger".to_string(),
-            created_at: Utc::now().timestamp(),
-            banned_by: Some(reporter_uuid.clone()),
-            reporter_session: Some(reporter_uuid.clone()),
-            reported_session: Some(session_id.clone()),
-            evidence: Some(format!("hwid: {}", hwid)),
-            status: "active".to_string(),
-        };
-        if let Err(e) = db::insert_ban(&db, hwid_ban) {
-            tracing::error!("Failed to save HWID ban to database: {:?}", e);
+
+        // Also ban by HWID, if the session bound one at authentication time
+        if let Some(hwid) = hwid.as_deref() {
+            let hwid_ban = Ban {
+                id: Uuid::new_v4().to_string(),
+                banned_entity: hwid.to_string(),
+                ban_type: "hardware".to_string(),
+                reason: "client-reported debugger".to_string(),
+                created_at: Utc::now().timestamp(),
+                banned_by: Some(reporter_uuid.clone()),
+                reporter_session: Some(reporter_uuid.clone()),
+                reported_session: Some(reporter_uuid.clone()),
+                evidence: Some(format!("hwid: {}", hwid)),
+                status: "active".to_string(),
+            };
+            if let Err(e) = db::insert_ban(&db, hwid_ban) {
+                tracing::error!("Failed to save HWID ban to database: {:?}", e);
+            }
         }
         
         // Audit log
         let audit = AuditLog {
             id: Uuid::new_v4().to_string(),
-            session_uuid: Some(reporter_uuid),
+            session_uuid: Some(reporter_uuid.clone()),
             event_type: "security_report".to_string(),
             event_data: serde_json::json!({
-                "reported_session": session_id,
+                "reported_session": reporter_uuid,
                 "hwid": hwid,
             }).to_string(),
             created_at: Utc::now().timestamp(),
@@ -437,7 +446,8 @@ pub async fn auth(
         }
     };
 
-    tracing::info!("Validating license_key: {}", license_key);
+    // The license key is a credential: log only that one was presented.
+    tracing::debug!("Validating presented license_key");
 
     // Verify license exists and is valid
     let is_valid_license = match db::get_license_by_key(&db, license_key) {
@@ -450,7 +460,7 @@ pub async fn auth(
     };
 
     if !is_valid_license {
-        tracing::warn!("Invalid or missing license_key: {}", license_key);
+        tracing::warn!("Invalid or missing license_key");
         let error_resp = serde_json::json!({"error": "invalid license_key"});
         return match crypto.encrypt_response(&session_id, error_resp) {
             Ok(encrypted_err) => HttpResponse::Forbidden().json(encrypted_err),
@@ -461,7 +471,7 @@ pub async fn auth(
     // Check if the license itself is banned
     let is_license_banned = db::is_entity_banned(&db, license_key).unwrap_or_default();
     if is_license_banned {
-        tracing::warn!("License is banned: {}", license_key);
+        tracing::warn!("License is banned");
         let error_resp = serde_json::json!({"error": "license is banned"});
         return match crypto.encrypt_response(&session_id, error_resp) {
             Ok(encrypted_err) => HttpResponse::Forbidden().json(encrypted_err),
@@ -486,7 +496,7 @@ pub async fn auth(
         }
     };
 
-    tracing::info!("Processing authenticated session with license: {}", license_key);
+    tracing::info!("Processing authenticated session");
 
     // Check if this is the admin bootstrap license - if so, mark the session as admin
     let is_admin = license_key == ADMIN_LICENSE_KEY;
@@ -504,7 +514,9 @@ pub async fn auth(
                 id: Uuid::new_v4().to_string(),
                 session_uuid: session_uuid.to_string(),
                 license_key: license_key.to_string(),
-                hardware_id: None,
+                // Bound once, at authentication: /report then bans this machine rather
+                // than whatever identifier a request body happens to carry.
+                hardware_id: payload.get("hwid").and_then(|v| v.as_str()).map(str::to_string),
                 client_public_key: vec![],
                 client_verifying_key: String::new(),
                 client_kyber_public: String::new(),
@@ -857,6 +869,20 @@ pub async fn refresh_token(
             return HttpResponse::build(StatusCode::from_u16(e.status_code()).unwrap()).body(e.to_string());
         }
     };
+
+    // The refresh token must belong to the session making the call, otherwise a leaked
+    // refresh token can be redeemed from any other session.
+    match crypto.validate_access_token(&session_id) {
+        Ok(caller_uuid) if caller_uuid == session_uuid => {}
+        Ok(_) => {
+            tracing::warn!("SECURITY: refresh token presented by a different session");
+            return HttpResponse::Forbidden().body("refresh_token does not belong to this session");
+        }
+        Err(e) => {
+            tracing::warn!("Invalid access token in refresh: {:?}", e);
+            return HttpResponse::Unauthorized().body("Invalid session");
+        }
+    }
 
     match crypto.generate_token_pair(&session_uuid) {
         Ok(tp) => {

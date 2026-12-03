@@ -19,16 +19,6 @@ use crate::logger::linfo;
 
 const KYBER_1024_CIPHERTEXT_SIZE: usize = 1568;  // Kyber-1024 encapsulation produces exactly 1568 bytes
 
-/// Message structure for encrypted communication
-#[derive(Debug, Serialize, Deserialize)]
-pub struct EncryptedMessage {
-    pub session_id: String,        // UUID - identifies the client session
-    pub nonce: String,              // 12 random bytes (ChaCha20Poly1305)
-    pub ciphertext: String,         // contains encrypted JSON payload
-    pub signature: String,          // Ed25519 signature over (session_id || nonce || ciphertext)
-    pub timestamp: i64,
-}
-
 /// Encrypted request: client includes session_id for O(1) server-side lookup
 /// Used for all authenticated API calls after /api/auth
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -53,7 +43,8 @@ pub struct EncryptedResponse {
 #[derive(Clone)]
 #[allow(unused)]
 pub struct SecuroClient {
-    // Static X25519 keypair (persists across sessions)
+    // "Static" only relative to the ephemeral key below: it is generated per instance and
+    // never persisted. Writing it to disk would remove forward secrecy.
     static_secret_key: SecretKey,
     static_public_key: PublicKey,
     
@@ -69,7 +60,10 @@ pub struct SecuroClient {
     kyber_secret_key: Vec<u8>,
     kyber_public_key: Vec<u8>,
     kyber_shared_secret: Option<Vec<u8>>,  // Decapsulated shared secret from server
-    session_key: Option<[u8; 32]>,         // Hybrid session key derived from X25519 + Kyber
+    // One key per direction, derived from the same hybrid secret. A single shared key
+    // would let the server's own responses be replayed back to it as requests.
+    c2s_key: Option<[u8; 32]>,             // client -> server ChaCha20Poly1305 key
+    s2c_key: Option<[u8; 32]>,             // server -> client ChaCha20Poly1305 key
     
     server_public_key: Option<PublicKey>,
     server_verifying_key: Option<VerifyingKey>,  // Server's Ed25519 key for response verification
@@ -118,7 +112,8 @@ impl SecuroClient {
             kyber_secret_key: kyber_kp.secret.to_vec(),
             kyber_public_key: kyber_kp.public.to_vec(),
             kyber_shared_secret: None,
-            session_key: None,
+            c2s_key: None,
+            s2c_key: None,
             server_public_key: None,
             server_verifying_key: None,
             stage1_server_ephemeral_b64: None,
@@ -289,11 +284,15 @@ impl SecuroClient {
         combined_secret.extend_from_slice(kyber_ss);
 
         let hkdf = Hkdf::<Sha256>::new(Some(b"securo-v2-session"), &combined_secret);
-        let mut session_key = [0u8; 32];
-        hkdf.expand(b"chacha20-encryption", &mut session_key)
+        let mut c2s_key = [0u8; 32];
+        let mut s2c_key = [0u8; 32];
+        hkdf.expand(b"chacha20-encryption-c2s", &mut c2s_key)
+            .map_err(|_| "HKDF expand failed")?;
+        hkdf.expand(b"chacha20-encryption-s2c", &mut s2c_key)
             .map_err(|_| "HKDF expand failed")?;
 
-        self.session_key = Some(session_key);
+        self.c2s_key = Some(c2s_key);
+        self.s2c_key = Some(s2c_key);
         Ok(())
     }
 
@@ -336,9 +335,9 @@ impl SecuroClient {
         session_id: &str,
         payload: serde_json::Value,
     ) -> Result<EncryptedRequest, Box<dyn std::error::Error>> {
-        let session_key = self.session_key.as_ref()
+        let c2s_key = self.c2s_key.as_ref()
             .ok_or("Session key not derived - call decapsulate_kyber first")?;
-        let cipher = ChaCha20Poly1305::new_from_slice(session_key)
+        let cipher = ChaCha20Poly1305::new_from_slice(c2s_key)
             .map_err(|_| "Invalid session key length")?;
 
         let now = std::time::SystemTime::now()
@@ -588,28 +587,29 @@ impl SecuroClient {
         &self,
         response: &EncryptedResponse,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {        
-        // Verify signature first if server key is set
-        if let Some(verifying_key) = &self.server_verifying_key {
-            // Reconstruct the message that was signed: nonce || timestamp || ciphertext
-            let mut sig_message = Vec::new();
-            sig_message.extend_from_slice(response.nonce.as_bytes());
-            sig_message.extend_from_slice(b"||");
-            sig_message.extend_from_slice(response.timestamp.to_string().as_bytes());
-            sig_message.extend_from_slice(b"||");
-            sig_message.extend_from_slice(response.ciphertext.as_bytes());
-            
-            // Decode and verify signature
-            let signature_bytes = BASE64_URL_SAFE.decode(&response.signature)?;
-            if signature_bytes.len() != 64 {
-                return Err("Invalid signature length".into());
-            }
-            
-            let mut sig_array = [0u8; 64];
-            sig_array.copy_from_slice(&signature_bytes);
-            let signature = Signature::from_bytes(&sig_array);
-            
-            verifying_key.verify(&sig_message, &signature)?;
+        // Always verify: skipping the check when no key is set would accept any response.
+        let verifying_key = self.server_verifying_key.as_ref()
+            .ok_or("Server verifying key not set - refusing to accept an unverified response")?;
+
+        // Reconstruct the message that was signed: nonce || timestamp || ciphertext
+        let mut sig_message = Vec::new();
+        sig_message.extend_from_slice(response.nonce.as_bytes());
+        sig_message.extend_from_slice(b"||");
+        sig_message.extend_from_slice(response.timestamp.to_string().as_bytes());
+        sig_message.extend_from_slice(b"||");
+        sig_message.extend_from_slice(response.ciphertext.as_bytes());
+
+        // Decode and verify signature
+        let signature_bytes = BASE64_URL_SAFE.decode(&response.signature)?;
+        if signature_bytes.len() != 64 {
+            return Err("Invalid signature length".into());
         }
+
+        let mut sig_array = [0u8; 64];
+        sig_array.copy_from_slice(&signature_bytes);
+        let signature = Signature::from_bytes(&sig_array);
+
+        verifying_key.verify(&sig_message, &signature)?;
         
         // Validate response timestamp freshness (TTL validation)
         let now = SystemTime::now()
@@ -626,9 +626,9 @@ impl SecuroClient {
             ).into());
         }
 
-        let session_key = self.session_key.as_ref()
+        let s2c_key = self.s2c_key.as_ref()
             .ok_or("Session key not derived")?;
-        let cipher = ChaCha20Poly1305::new_from_slice(session_key)
+        let cipher = ChaCha20Poly1305::new_from_slice(s2c_key)
             .map_err(|_| "Invalid session key length")?;
 
         let nonce_bytes = BASE64_URL_SAFE.decode(&response.nonce)?;

@@ -5,6 +5,7 @@ use securo::client::crypto::{SecuroClient, EncryptedResponse};
 pub async fn bootstrap_authenticate(
     client: &reqwest::Client,
     crypto: &SecuroClient,
+    hwid: &str,
 ) -> Result<(String, String), Box<dyn std::error::Error>> {
     tracing::info!("Bootstrap: Authenticating with admin license key...");
     
@@ -13,7 +14,8 @@ pub async fn bootstrap_authenticate(
         .ok_or("Session ID not set")?;
 
     let payload = serde_json::json!({
-        "license_key": admin_license_key
+        "license_key": admin_license_key,
+        "hwid": hwid,
     });
     
     // Encrypt the request with exchange token (which is valid for /auth)
@@ -154,5 +156,7 @@ pub async fn check_license(
     let encrypted_resp: EncryptedResponse = resp.json().await?;
     let response_data = crypto.decrypt_response(&encrypted_resp)?;
     
-    Ok(response_data.get("status").unwrap().to_string())
+    Ok(response_data.get("status")
+        .ok_or("status missing in check response")?
+        .to_string())
 }

@@ -32,9 +32,20 @@
 //!
 //! Security properties:
 //! - Post-quantum security via Kyber-1024
-//! - Forward secrecy via ephemeral keys
-//! - MITM protection via Ed25519 signatures
+//! - Forward secrecy from the server's per-exchange ephemeral X25519 key (see note below)
 //! - Stage binding via HMAC tokens
+//! - Separate HKDF-derived keys per direction, so responses cannot be replayed as requests
+//!
+//! ## Trust anchor
+//!
+//! The Stage-1 Ed25519 signature is made with the key the server transmits in the same
+//! response, and the server generates fresh keypairs on start-up, so that signature proves
+//! key-material consistency, **not** server identity. Server authentication comes from TLS
+//! certificate pinning ([`client::pin`]); run this protocol over a pinned TLS connection.
+//!
+//! Forward secrecy comes from the server ephemeral key combined with the client's *static*
+//! X25519 key. It holds only while that client key lives and dies with the `SecuroClient`
+//! instance; persisting it to disk removes forward secrecy.
 //!
 //! ## Key Data Structures
 //!

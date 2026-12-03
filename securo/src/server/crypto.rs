@@ -37,6 +37,11 @@ use crate::logger::{
 const KYBER_1024_CIPHERTEXT_SIZE: usize = 1568;  // Kyber-1024 encapsulation produces exactly 1568 bytes
 const NONCE_MAX_AGE_SECS: u64 = 120; // 2 minutes
 const NONCE_CACHE_MAX_SIZE: usize = 10000;
+const REQUEST_TTL_SECS: i64 = 60; // accepted clock skew on request timestamps
+/// Caps on state that unauthenticated callers can create. Without them, `/exchange/stage1`
+/// and session creation are a trivial memory-exhaustion vector.
+const PENDING_EXCHANGE_MAX: usize = 4096;
+const SESSION_MAX: usize = 16384;
 
 /// Time-windowed nonce cache with automatic cleanup
 #[derive(Clone)]
@@ -111,16 +116,6 @@ pub struct TokenPair {
     pub refresh_token: String,
     pub token_type: String,     // "Bearer"
     pub expires_in: u64,        // seconds until access_token expires
-}
-
-/// Message structure for encrypted communication
-#[derive(Debug, Serialize, Deserialize)]
-pub struct EncryptedMessage {
-    pub session_id: String,        // UUID - identifies the client session
-    pub nonce: String,
-    pub ciphertext: String,
-    pub signature: String,          // Ed25519 signature over (session_id || nonce || ciphertext)
-    pub timestamp: i64,
 }
 
 /// Used for all authenticated API calls after /api/auth
@@ -219,7 +214,11 @@ pub struct SessionData {
     pub public_key: PublicKey,
     pub last_heartbeat: u64,  // Unix timestamp in seconds
     pub used_nonces: NonceCache,  // Time-windowed nonce cache to prevent replay attacks
-    pub session_key: [u8; 32],    // Hybrid-derived session key for ChaCha20Poly1305
+    // Separate keys per direction: with one shared key the server accepts its own
+    // responses as client requests (reflection), and a nonce collision across
+    // directions would be keystream reuse.
+    pub c2s_key: [u8; 32],        // client -> server ChaCha20Poly1305 key
+    pub s2c_key: [u8; 32],        // server -> client ChaCha20Poly1305 key
 }
 
 
@@ -234,6 +233,7 @@ pub enum ServerError {
     SessionNotFound,
     InvalidSignature,
     InvalidProof,
+    Overloaded,
 }
 
 impl std::fmt::Display for ServerError {
@@ -248,6 +248,7 @@ impl std::fmt::Display for ServerError {
             ServerError::SessionNotFound => write!(f, "Session not found or expired"),
             ServerError::InvalidSignature => write!(f, "Invalid signature"),
             ServerError::InvalidProof => write!(f, "Invalid proof of possession"),
+            ServerError::Overloaded => write!(f, "Server busy, try again later"),
         }
     }
 }
@@ -266,6 +267,7 @@ impl ServerError {
             ServerError::SessionNotFound => 401, // Unauthorized
             ServerError::InvalidSignature |
             ServerError::InvalidProof => 403, // Forbidden - authentication failed
+            ServerError::Overloaded => 503, // Service Unavailable - state caps reached
         }
     }
 
@@ -467,7 +469,22 @@ impl SecuroServ {
             created_at: now,
         };
         
-        self.pending_exchanges.write().unwrap().insert(stage_token.clone(), pending);
+        {
+            let mut exchanges = self.pending_exchanges.write().unwrap();
+            if exchanges.len() >= PENDING_EXCHANGE_MAX {
+                drop(exchanges);
+                self.cleanup_expired_pending_exchanges();
+                exchanges = self.pending_exchanges.write().unwrap();
+                if exchanges.len() >= PENDING_EXCHANGE_MAX {
+                    tracing::warn!(
+                        "Pending exchange cap reached ({}), rejecting Stage 1 request",
+                        PENDING_EXCHANGE_MAX
+                    );
+                    return Err(ServerError::Overloaded);
+                }
+            }
+            exchanges.insert(stage_token.clone(), pending);
+        }
         
         ldebug!(self.logger, "Server ephemeral key generated and signed");
         ldebug!(self.logger, "Stage token generated for session fixation protection");
@@ -625,7 +642,7 @@ impl SecuroServ {
         let client_verifying_bytes = BASE64_URL_SAFE.decode(&req.client_verifying_key)
             .map_err(|_| ServerError::InvalidKey)?;
         
-        if client_x25519_bytes.len() != 32 {
+        if client_x25519_bytes.len() != 32 || client_verifying_bytes.len() != 32 {
             return Err(ServerError::InvalidKey);
         }
 
@@ -704,7 +721,7 @@ impl SecuroServ {
         let kyber_ciphertext = BASE64_URL_SAFE.encode(kyber_ciphertext_bytes);
         let kyber_shared_secret = kyber_shared_secret.to_vec();
 
-        let session_key = self.derive_hybrid_session_key(
+        let (c2s_key, s2c_key) = self.derive_hybrid_session_keys(
             &client_public_key,
             &kyber_shared_secret,
             stage1_ephemeral_secret,
@@ -719,10 +736,20 @@ impl SecuroServ {
             public_key: client_public_key.clone(),
             last_heartbeat: now,
             used_nonces: NonceCache::new(),
-            session_key,
+            c2s_key,
+            s2c_key,
         };
 
         let mut sessions = self.sessions.write().unwrap();
+        if sessions.len() >= SESSION_MAX && !sessions.contains_key(&session_uuid) {
+            drop(sessions);
+            self.cleanup_expired_sessions();
+            sessions = self.sessions.write().unwrap();
+            if sessions.len() >= SESSION_MAX {
+                tracing::warn!("Session cap reached ({}), rejecting exchange", SESSION_MAX);
+                return Err(ServerError::Overloaded);
+            }
+        }
         sessions.insert(session_uuid, session_data);
         
         // Compute HMAC of encrypted_verifying_key using Kyber shared secret
@@ -766,7 +793,8 @@ impl SecuroServ {
         encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(self.jwt_secret.as_bytes()),
+            &EncodingKey::from_secret(self.jwt_secret.as_bytes())
+                .map_err(|_| ServerError::EncryptionFailed)?,
         )
         .map_err(|_| ServerError::InvalidSession)
     }
@@ -788,7 +816,8 @@ impl SecuroServ {
         encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(self.jwt_secret.as_bytes()),
+            &EncodingKey::from_secret(self.jwt_secret.as_bytes())
+                .map_err(|_| ServerError::EncryptionFailed)?,
         )
         .map_err(|_| ServerError::InvalidSession)
     }
@@ -797,7 +826,8 @@ impl SecuroServ {
     pub fn generate_token_pair(&self, session_id: &Uuid) -> Result<TokenPair, ServerError> {
         let access_token = self.generate_access_token(session_id)?;
         let refresh_token = self.generate_refresh_token(session_id)?;
-        linfo!(self.logger, "Generated token pair (access: {}, refresh: {})", access_token, refresh_token);
+        // Never log the tokens themselves: they are bearer credentials.
+        linfo!(self.logger, "Generated token pair for session {}", session_id);
 
         Ok(TokenPair {
             access_token,
@@ -824,7 +854,8 @@ impl SecuroServ {
         encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(self.jwt_secret.as_bytes()),
+            &EncodingKey::from_secret(self.jwt_secret.as_bytes())
+                .map_err(|_| ServerError::EncryptionFailed)?,
         )
         .map_err(|_| ServerError::InvalidSession)
     }
@@ -838,7 +869,8 @@ impl SecuroServ {
         
         let token_data = decode::<Claims>(
             token,
-            &DecodingKey::from_secret(self.jwt_secret.as_bytes()),
+            &DecodingKey::from_secret(self.jwt_secret.as_bytes())
+                .map_err(|_| ServerError::InvalidSession)?,
             &validation,
         )
         .map_err(|e| {
@@ -913,13 +945,14 @@ impl SecuroServ {
         SalsaBox::new(client_public_key, &self.secret_key)
     }
 
-    /// Derive protocol-v2 session key using HKDF(X25519 || Kyber-1024).
-    fn derive_hybrid_session_key(
+    /// Derive protocol-v2 session keys using HKDF(X25519 || Kyber-1024).
+    /// Returns (client->server, server->client): one key per direction.
+    fn derive_hybrid_session_keys(
         &self,
         client_public_key: &PublicKey,
         kyber_shared_secret: &[u8],
         stage1_ephemeral_secret: Option<&[u8; 32]>,
-    ) -> Result<[u8; 32], ServerError> {
+    ) -> Result<([u8; 32], [u8; 32]), ServerError> {
         let static_secret = StaticSecret::from(self.secret_key.to_bytes());
         let client_x25519_pub = X25519PublicKey::from(*client_public_key.as_bytes());
         let static_shared = static_secret.diffie_hellman(&client_x25519_pub);
@@ -940,33 +973,34 @@ impl SecuroServ {
         combined_secret.extend_from_slice(kyber_shared_secret);
 
         let hkdf = Hkdf::<Sha256>::new(Some(b"securo-v2-session"), &combined_secret);
-        let mut session_key = [0u8; 32];
-        hkdf.expand(b"chacha20-encryption", &mut session_key)
+        let mut c2s_key = [0u8; 32];
+        let mut s2c_key = [0u8; 32];
+        hkdf.expand(b"chacha20-encryption-c2s", &mut c2s_key)
+            .map_err(|_| ServerError::EncryptionFailed)?;
+        hkdf.expand(b"chacha20-encryption-s2c", &mut s2c_key)
             .map_err(|_| ServerError::EncryptionFailed)?;
 
-        Ok(session_key)
+        Ok((c2s_key, s2c_key))
     }
 
-    /// Decrypt an encrypted request
-    /// Uses client-provided session_id (JWT token) for HashMap lookup
-    pub fn decrypt_request(
+    /// Decrypt an encrypted request, accepting only the given token types.
+    /// Shared by every endpoint so the AEAD, replay and freshness checks exist once.
+    fn decrypt_request_as(
         &self,
         req: &EncryptedRequest,
+        allowed_token_types: &[&str],
     ) -> Result<(String, serde_json::Value), ServerError> {
-        // The session_id is a JWT token - ONLY accept access tokens for regular encrypted requests
-        // This prevents bypass of license checks using exchange tokens
-        let session_uuid = self.validate_access_token(&req.session_id)?;
+        let session_uuid = self.validate_any_token(&req.session_id, allowed_token_types)?;
 
         // Check timestamp freshness (TTL validation)
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
-        let ttl_seconds: i64 = 60;  // 60 second TTL for requests
-        
-        if (now - req.timestamp).abs() > ttl_seconds {
-            tracing::warn!("Request timestamp outside TTL window (timestamp: {}, now: {}, ttl: {})", 
-                req.timestamp, now, ttl_seconds);
+
+        if (now - req.timestamp).abs() > REQUEST_TTL_SECS {
+            tracing::warn!("Request timestamp outside TTL window (timestamp: {}, now: {}, ttl: {})",
+                req.timestamp, now, REQUEST_TTL_SECS);
             return Err(ServerError::InvalidProof);
         }
 
@@ -982,17 +1016,12 @@ impl SecuroServ {
 
         let mut sessions = self.sessions.write()
             .map_err(|_| ServerError::InvalidSession)?;
-        
+
         let session_data = sessions.get_mut(&session_uuid)
             .ok_or(ServerError::SessionNotFound)?;
 
-        // Check for nonce reuse with time-windowed cache
-        if !session_data.used_nonces.check_and_insert(&req.nonce) {
-            tracing::warn!("SECURITY: Nonce reuse detected - possible replay attack!");
-            return Err(ServerError::InvalidNonce);
-        }
-        
-        let cipher = ChaCha20Poly1305::new_from_slice(&session_data.session_key)
+        // Client -> server direction only: a server response must not decrypt here.
+        let cipher = ChaCha20Poly1305::new_from_slice(&session_data.c2s_key)
             .map_err(|_| ServerError::DecryptionFailed)?;
         let mut nonce_array = [0u8; 12];
         nonce_array.copy_from_slice(&nonce_bytes);
@@ -1003,6 +1032,18 @@ impl SecuroServ {
             aad: &ts_aad,
         })
             .map_err(|_| ServerError::DecryptionFailed)?;
+
+        // Record the nonce only once the message is authenticated: the session id travels
+        // in cleartext, so anyone who reads it could otherwise fill or poison this cache.
+        if !session_data.used_nonces.check_and_insert(&req.nonce) {
+            tracing::warn!("SECURITY: Nonce reuse detected - possible replay attack!");
+            return Err(ServerError::InvalidNonce);
+        }
+
+        // An authenticated request is proof of life: without this every session is dropped
+        // one hour after creation regardless of activity.
+        session_data.last_heartbeat = now.max(0) as u64;
+        drop(sessions);
 
         let plaintext_str = String::from_utf8(plaintext)
             .map_err(|_| ServerError::DecryptionFailed)?;
@@ -1015,6 +1056,16 @@ impl SecuroServ {
             .unwrap_or_else(|| serde_json::json!({}));
 
         Ok((req.session_id.clone(), inner_payload))
+    }
+
+    /// Decrypt an encrypted request
+    /// ONLY accepts access tokens, so license checks cannot be bypassed with an
+    /// exchange token.
+    pub fn decrypt_request(
+        &self,
+        req: &EncryptedRequest,
+    ) -> Result<(String, serde_json::Value), ServerError> {
+        self.decrypt_request_as(req, &["access"])
     }
 
     /// Decrypt a request for the AUTH endpoint ONLY
@@ -1024,67 +1075,7 @@ impl SecuroServ {
         &self,
         req: &EncryptedRequest,
     ) -> Result<(String, serde_json::Value), ServerError> {
-        // The session_id is a JWT token - accept BOTH exchange and access tokens for auth
-        let session_uuid = self.validate_any_token(&req.session_id, &["access", "exchange"])?;
-
-        // Check timestamp freshness (TTL validation)
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let ttl_seconds: i64 = 60;  // 60 second TTL for requests
-        
-        if (now - req.timestamp).abs() > ttl_seconds {
-            tracing::warn!("Request timestamp outside TTL window (timestamp: {}, now: {}, ttl: {})", 
-                req.timestamp, now, ttl_seconds);
-            return Err(ServerError::InvalidProof);
-        }
-
-        // Decode nonce and ciphertext
-        let nonce_bytes = BASE64_URL_SAFE.decode(&req.nonce)
-            .map_err(|_| ServerError::InvalidNonce)?;
-        let ciphertext = BASE64_URL_SAFE.decode(&req.ciphertext)
-            .map_err(|_| ServerError::InvalidCiphertext)?;
-
-        if nonce_bytes.len() != 12 {
-            return Err(ServerError::InvalidNonce);
-        }
-
-        let mut sessions = self.sessions.write()
-            .map_err(|_| ServerError::InvalidSession)?;
-        
-        let session_data = sessions.get_mut(&session_uuid)
-            .ok_or(ServerError::SessionNotFound)?;
-
-        // Check for nonce reuse with time-windowed cache
-        if !session_data.used_nonces.check_and_insert(&req.nonce) {
-            tracing::warn!("SECURITY: Nonce reuse detected - possible replay attack!");
-            return Err(ServerError::InvalidNonce);
-        }
-        
-        let cipher = ChaCha20Poly1305::new_from_slice(&session_data.session_key)
-            .map_err(|_| ServerError::DecryptionFailed)?;
-        let mut nonce_array = [0u8; 12];
-        nonce_array.copy_from_slice(&nonce_bytes);
-        let nonce = ChaNonce::from(nonce_array);
-        let ts_aad = req.timestamp.to_le_bytes();
-        let plaintext = cipher.decrypt(&nonce, Payload {
-            msg: ciphertext.as_ref(),
-            aad: &ts_aad,
-        })
-            .map_err(|_| ServerError::DecryptionFailed)?;
-
-        let plaintext_str = String::from_utf8(plaintext)
-            .map_err(|_| ServerError::DecryptionFailed)?;
-        let payload: serde_json::Value = serde_json::from_str(&plaintext_str)
-            .map_err(|_| ServerError::DecryptionFailed)?;
-
-        // Extract the actual payload
-        let inner_payload = payload.get("payload")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({}));
-
-        Ok((req.session_id.clone(), inner_payload))
+        self.decrypt_request_as(req, &["access", "exchange"])
     }
 
     /// Encrypt a response
@@ -1100,7 +1091,7 @@ impl SecuroServ {
         let session_data = sessions.get(&session_uuid)
             .ok_or(ServerError::SessionNotFound)?;
 
-        let cipher = ChaCha20Poly1305::new_from_slice(&session_data.session_key)
+        let cipher = ChaCha20Poly1305::new_from_slice(&session_data.s2c_key)
             .map_err(|_| ServerError::EncryptionFailed)?;
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)

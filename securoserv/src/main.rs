@@ -108,7 +108,7 @@ async fn main() -> std::io::Result<()> {
                 .wrap(Logger::default())
                 .service(configure_routes())
         })
-        .bind_rustls_0_23(("0.0.0.0", 8443), config)?
+        .bind_rustls_0_23(("127.0.0.1", 8443), config)?
         .run()
         .await
     } else {
@@ -122,7 +122,7 @@ async fn main() -> std::io::Result<()> {
                 .wrap(Logger::default())
                 .service(configure_routes())
         })
-        .bind(("0.0.0.0", 8080))?
+        .bind(("127.0.0.1", 8080))?
         .run()
         .await
     }

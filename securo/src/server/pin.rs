@@ -54,6 +54,8 @@ impl ClientCertVerifier for PinnedClientCertVerifier {
         vec![
             rustls::SignatureScheme::RSA_PKCS1_SHA256,
             rustls::SignatureScheme::RSA_PSS_SHA256,
+            rustls::SignatureScheme::RSA_PSS_SHA384,
+            rustls::SignatureScheme::RSA_PSS_SHA512,
             rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
             rustls::SignatureScheme::ED25519,
         ]
@@ -83,11 +85,11 @@ fn verify_client_signature(
         rustls::SignatureScheme::RSA_PKCS1_SHA256 => webpki::ring::RSA_PKCS1_2048_8192_SHA256,
         rustls::SignatureScheme::ECDSA_NISTP256_SHA256 => webpki::ring::ECDSA_P256_SHA256,
         rustls::SignatureScheme::ED25519 => webpki::ring::ED25519,
-        // RSA-PSS not directly supported in webpki-ring
-        rustls::SignatureScheme::RSA_PSS_SHA256 => {
-            tracing::debug!("RSA-PSS not supported via webpki, accepting due to exact cert pinning");
-            return Ok(HandshakeSignatureValid::assertion());
-        }
+        // TLS 1.3 forbids PKCS#1 v1.5 here (RFC 8446 4.2.3), so an RSA certificate always
+        // signs with RSA-PSS: this arm is the live path, never a corner case.
+        rustls::SignatureScheme::RSA_PSS_SHA256 => webpki::ring::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+        rustls::SignatureScheme::RSA_PSS_SHA384 => webpki::ring::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+        rustls::SignatureScheme::RSA_PSS_SHA512 => webpki::ring::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
         _ => {
             return Err(rustls::Error::General(
                 format!("Unsupported signature scheme: {:?}", dss.scheme)
