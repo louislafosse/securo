@@ -1,6 +1,6 @@
 use crypto_box::{
-    aead::{Aead, AeadCore, OsRng},
-    PublicKey, SalsaBox, SecretKey,
+    aead::{Aead, OsRng},
+    PublicKey, SecretKey,
 };
 use chacha20poly1305::{
     ChaCha20Poly1305,
@@ -9,15 +9,24 @@ use chacha20poly1305::{
 };
 use serde::{Deserialize, Serialize};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_SAFE};
-use ed25519_dalek::{SigningKey, VerifyingKey, Signature, Verifier};
-use pqc_kyber::{RngCore, decapsulate, keypair};
+use ml_kem::{Encapsulate, array::Array};
+use crypto_box::aead::rand_core::RngCore;
 use std::time::{SystemTime, UNIX_EPOCH};
-use hmac::{Hmac, Mac};
-use hkdf::Hkdf;
-use sha2::Sha256;
+use crate::identity::{PinnedIdentity, stage1_transcript};
 use crate::logger::linfo;
 
-const KYBER_1024_CIPHERTEXT_SIZE: usize = 1568;  // Kyber-1024 encapsulation produces exactly 1568 bytes
+/// ML-KEM-1024 encapsulation key length (FIPS 203).
+const ML_KEM_1024_ENCAPSULATION_KEY_SIZE: usize = 1568;
+/// Must match the server's Stage 2 associated data.
+const STAGE2_AAD: &[u8] = b"securo-v3-stage2";
+
+/// Decode a 32-byte X25519 public key from base64.
+fn decode_x25519(b64: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    let bytes = BASE64_URL_SAFE.decode(b64)?;
+    bytes
+        .try_into()
+        .map_err(|_| "X25519 public key must be 32 bytes".into())
+}
 
 /// Encrypted request: client includes session_id for O(1) server-side lookup
 /// Used for all authenticated API calls after /api/auth
@@ -39,106 +48,84 @@ pub struct EncryptedResponse {
     pub timestamp: i64,
 }
 
-/// Client crypto state (session-based - generates ephemeral keys and stores session ID)
+/// Client crypto state.
+///
+/// The server's identity keys are pinned at construction: nothing the server sends can
+/// change them, so a MITM cannot substitute its own keys even if it defeats TLS.
 #[derive(Clone)]
-#[allow(unused)]
 pub struct SecuroClient {
-    // "Static" only relative to the ephemeral key below: it is generated per instance and
-    // never persisted. Writing it to disk would remove forward secrecy.
+    // X25519 keypair for the DH legs. Generated per instance and never persisted;
+    // writing it to disk would cost forward secrecy.
     static_secret_key: SecretKey,
     static_public_key: PublicKey,
-    
-    // Ephemeral X25519 keypair (fresh for each exchange)
-    ephemeral_secret_key: SecretKey,
-    ephemeral_public_key: PublicKey,
-    
-    // Ed25519 keypair for signatures
-    signing_key: SigningKey,
-    verifying_key: VerifyingKey,
-    
-    // POST-QUANTUM: Kyber-1024 keypair
-    kyber_secret_key: Vec<u8>,
-    kyber_public_key: Vec<u8>,
-    kyber_shared_secret: Option<Vec<u8>>,  // Decapsulated shared secret from server
-    // One key per direction, derived from the same hybrid secret. A single shared key
-    // would let the server's own responses be replayed back to it as requests.
-    c2s_key: Option<[u8; 32]>,             // client -> server ChaCha20Poly1305 key
-    s2c_key: Option<[u8; 32]>,             // server -> client ChaCha20Poly1305 key
-    
-    server_public_key: Option<PublicKey>,
-    server_verifying_key: Option<VerifyingKey>,  // Server's Ed25519 key for response verification
-    stage1_server_ephemeral_b64: Option<String>,
-    stage1_server_signature_b64: Option<String>,
+
+    // Pinned server identity (Ed25519 + ML-DSA-87).
+    pinned: PinnedIdentity,
+
+    // Established during the exchange.
+    server_x25519_public: Option<PublicKey>,
+    boot_c2s: Option<[u8; 32]>,
+    boot_s2c: Option<[u8; 32]>,
+    c2s_key: Option<[u8; 32]>,
+    s2c_key: Option<[u8; 32]>,
     session_id: Option<String>,
     logger: crate::logger::LoggerHandle,
 }
 
+impl Drop for SecuroClient {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        // Leaving keys in freed memory is a gift to anyone dumping the process.
+        for key in [&mut self.boot_c2s, &mut self.boot_s2c, &mut self.c2s_key, &mut self.s2c_key] {
+            if let Some(bytes) = key.as_mut() {
+                bytes.zeroize();
+            }
+        }
+    }
+}
+
+/// What the client must send in Stage 2, produced by
+/// [`SecuroClient::verify_stage1_and_encapsulate`].
+#[derive(Debug, Clone)]
+pub struct Stage2Material {
+    pub ml_kem_ciphertext: String,
+    pub nonce: String,
+    pub ciphertext: String,
+}
+
 impl SecuroClient {
-
-    /// Create a client crypto instance with no logging
-    pub fn new() -> Self {
-        Self::new_with_logger(crate::logger::LoggerHandle::null())
+    /// Create a client that trusts exactly this server identity.
+    pub fn new(pinned: PinnedIdentity) -> Self {
+        Self::new_with_logger(pinned, crate::logger::LoggerHandle::null())
     }
 
-    // Create a client crypto instance with verbose logging enabled
-    pub fn new_with_verbose() -> Self {
-        Self::new_with_logger(crate::logger::LoggerHandle::tracing())
+    /// Create a client with verbose logging enabled.
+    pub fn new_with_verbose(pinned: PinnedIdentity) -> Self {
+        Self::new_with_logger(pinned, crate::logger::LoggerHandle::tracing())
     }
 
-    /// Create a client crypto instance with fresh X25519 (static + ephemeral), Ed25519, and Kyber-1024 keypairs
-    pub fn new_with_logger(logger: crate::logger::LoggerHandle) -> Self {
+    /// Create a client with a custom logger.
+    pub fn new_with_logger(pinned: PinnedIdentity, logger: crate::logger::LoggerHandle) -> Self {
         let static_secret_key = SecretKey::generate(&mut OsRng);
         let static_public_key = static_secret_key.public_key();
-        
-        let ephemeral_secret_key = SecretKey::generate(&mut OsRng);
-        let ephemeral_public_key = ephemeral_secret_key.public_key();
-        
-        let signing_key = SigningKey::generate(&mut OsRng);
-        let verifying_key = signing_key.verifying_key();
 
-        let mut rng = OsRng;
-        let kyber_kp = keypair(&mut rng).expect("Failed to generate Kyber keypair");
-        
-        linfo!(logger, "Client ephemeral keypair generated");
-        linfo!(logger, "Kyber-1024 keypair generated (post-quantum)");
+        linfo!(logger, "Client X25519 keypair generated");
 
         Self {
             static_secret_key,
             static_public_key,
-            ephemeral_secret_key,
-            ephemeral_public_key,
-            signing_key,
-            verifying_key,
-            kyber_secret_key: kyber_kp.secret.to_vec(),
-            kyber_public_key: kyber_kp.public.to_vec(),
-            kyber_shared_secret: None,
+            pinned,
+            server_x25519_public: None,
+            boot_c2s: None,
+            boot_s2c: None,
             c2s_key: None,
             s2c_key: None,
-            server_public_key: None,
-            server_verifying_key: None,
-            stage1_server_ephemeral_b64: None,
-            stage1_server_signature_b64: None,
             session_id: None,
-            logger
+            logger,
         }
     }
 
-    /// Get the client's Ed25519 verifying key (public) as base64
-    pub fn get_verifying_key_base64(&self) -> String {
-        BASE64_URL_SAFE.encode(self.verifying_key.as_bytes())
-    }
-
-    /// Get the client's ephemeral X25519 public key as base64
-    pub fn get_ephemeral_public_base64(&self) -> String {
-        BASE64_URL_SAFE.encode(self.ephemeral_public_key.as_bytes())
-    }
-
-    /// Get the client's Kyber-1024 public key as base64 (POST-QUANTUM)
-    pub fn get_kyber_public_base64(&self) -> String {
-        BASE64_URL_SAFE.encode(&self.kyber_public_key)
-    }
-
-    /// Set the session ID received from registration
+    /// Set the session ID received from the exchange or from authentication.
     pub fn set_session_id(&mut self, session_id: String) {
         self.session_id = Some(session_id);
     }
@@ -153,178 +140,127 @@ impl SecuroClient {
         BASE64_URL_SAFE.encode(self.static_public_key.as_bytes())
     }
 
-    /// Set the server's public key
-    pub fn set_server_public_key(&mut self, server_public_key_b64: &str) -> Result<(), Box<dyn std::error::Error>> {
-        // Decode the server's public key
-        let server_public_key_bytes = BASE64_URL_SAFE.decode(server_public_key_b64)?;
-        
-        if server_public_key_bytes.len() != 32 {
-            return Err("Invalid public key length".into());
-        }
-
-        let mut key_array = [0u8; 32];
-        key_array.copy_from_slice(&server_public_key_bytes);
-        self.server_public_key = Some(PublicKey::from(key_array));
-
-        Ok(())
-    }
-
-    /// Set the server's Ed25519 verifying key for response signature verification
-    pub fn set_server_verifying_key(&mut self, server_verifying_key_b64: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let server_verifying_key_bytes = BASE64_URL_SAFE.decode(server_verifying_key_b64)?;
-        
-        if server_verifying_key_bytes.len() != 32 {
-            return Err("Invalid verifying key length".into());
-        }
-
-        let verifying_key = VerifyingKey::from_bytes(
-            server_verifying_key_bytes[..32].as_ref().try_into()?
-        )?;
-        
-        self.server_verifying_key = Some(verifying_key);
-        Ok(())
-    }
-
-    /// Decapsulate Kyber ciphertext to derive post-quantum shared secret
-    pub fn decapsulate_kyber(&mut self, kyber_ciphertext_b64: &str) -> Result<(), Box<dyn std::error::Error>> {
-        if kyber_ciphertext_b64.is_empty() {
-            return Err("Kyber ciphertext is required".into());
-        }
-        
-        let ciphertext = BASE64_URL_SAFE.decode(kyber_ciphertext_b64)?;
-        
-        // SECURITY: Validate ciphertext length - Kyber-1024 produces exactly 1568 bytes
-        // An attacker modifying the ciphertext length could cause decapsulation to fail
-        // in unexpected ways, or could exploit edge cases in the decapsulation algorithm.
-        // By validating length upfront, we ensure the ciphertext hasn't been tampered with.
-        if ciphertext.len() != KYBER_1024_CIPHERTEXT_SIZE {
-            tracing::warn!(
-                "SECURITY: Invalid Kyber ciphertext length: got {} bytes, expected {} bytes. Possible MITM!",
-                ciphertext.len(),
-                KYBER_1024_CIPHERTEXT_SIZE
-            );
+    /// Stage 2, part one: check Stage 1 against the pinned identity, then encapsulate.
+    ///
+    /// Both signatures must verify. The transcript covers every key in the Stage 1
+    /// response, so once this returns the server's X25519 and ML-KEM keys are
+    /// authenticated and the ML-KEM secret can only be recovered by the real server.
+    pub fn verify_stage1_and_encapsulate(
+        &mut self,
+        server_x25519_public_b64: &str,
+        server_ephemeral_public_b64: &str,
+        server_ml_kem_public_b64: &str,
+        signature_ed25519_b64: &str,
+        signature_ml_dsa_b64: &str,
+    ) -> Result<Stage2Material, Box<dyn std::error::Error>> {
+        let server_static = decode_x25519(server_x25519_public_b64)?;
+        let server_ephemeral = decode_x25519(server_ephemeral_public_b64)?;
+        let server_ml_kem = BASE64_URL_SAFE.decode(server_ml_kem_public_b64)?;
+        if server_ml_kem.len() != ML_KEM_1024_ENCAPSULATION_KEY_SIZE {
             return Err(format!(
-                "Invalid Kyber ciphertext length: got {}, expected {}",
-                ciphertext.len(),
-                KYBER_1024_CIPHERTEXT_SIZE
-            ).into());
+                "server ML-KEM key has length {}, expected {}",
+                server_ml_kem.len(),
+                ML_KEM_1024_ENCAPSULATION_KEY_SIZE
+            )
+            .into());
         }
-        
-        let shared_secret = decapsulate(&ciphertext, &self.kyber_secret_key)
-            .map_err(|_| "Failed to decapsulate Kyber ciphertext")?;
-        
-        self.kyber_shared_secret = Some(shared_secret.to_vec());
 
-        self.derive_session_key()?;
-        Ok(())
-    }
+        let transcript = stage1_transcript(&server_static, &server_ephemeral, &server_ml_kem);
+        self.pinned.verify(
+            &transcript,
+            &BASE64_URL_SAFE.decode(signature_ed25519_b64)?,
+            &BASE64_URL_SAFE.decode(signature_ml_dsa_b64)?,
+        )?;
+        linfo!(self.logger, "Stage 1 verified against pinned Ed25519 + ML-DSA-87 identity");
 
-    /// Verify the HMAC of the encrypted verifying key using the Kyber shared secret
-    pub fn verify_verifying_key_hmac(
-        &self,
-        encrypted_verifying_key_b64: &str,
-        expected_hmac_b64: &str,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        if let Some(kyber_ss) = &self.kyber_shared_secret {
-            let encrypted_bytes = BASE64_URL_SAFE.decode(encrypted_verifying_key_b64)?;
-
-            // Compute HMAC of encrypted verifying key using Kyber shared secret
-            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(kyber_ss)
-                .map_err(|_| "Failed to create HMAC")?;
-            mac.update(&encrypted_bytes);
-            
-            // Decode and verify expected HMAC against computed HMAC
-            let expected_hmac_bytes = BASE64_URL_SAFE.decode(expected_hmac_b64)?;
-            mac.verify_slice(&expected_hmac_bytes)
-                .map_err(|_| "Verifying key HMAC verification failed")?;
-            
-            Ok(())
-        } else {
-            Err("Kyber shared secret not available for HMAC verification".into())
-        }
-    }
-
-    /// Create a shared secret box with the server
-    /// Uses X25519 static key for crypto_box (asymmetric encryption)
-    /// NOTE: Kyber provides post-quantum security via HMAC authentication.
-    fn create_box(&self) -> Result<SalsaBox, Box<dyn std::error::Error>> {
-        let server_public_key = self.server_public_key.as_ref()
-            .ok_or("Server public key not set")?;
-        
-        Ok(SalsaBox::new(server_public_key, &self.static_secret_key))
-    }
-
-    /// Derive hybrid session key from X25519 + Kyber shared secrets using HKDF-SHA256.
-    fn derive_session_key(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        let server_public = self.server_public_key.as_ref()
-            .ok_or("Server public key not set")?;
-        let stage1_ephemeral_b64 = self.stage1_server_ephemeral_b64.as_ref()
-            .ok_or("Missing Stage 1 server ephemeral for hybrid derivation")?;
-        let kyber_ss = self.kyber_shared_secret.as_ref()
-            .ok_or("Kyber shared secret not available")?;
+        // POST-QUANTUM: encapsulate to the key we just authenticated.
+        let encoded_ek = Array::try_from(server_ml_kem.as_slice())
+            .map_err(|_| "invalid ML-KEM encapsulation key encoding")?;
+        let server_ek = ml_kem::ml_kem_1024::EncapsulationKey::new(&encoded_ek)
+            .map_err(|_| "invalid ML-KEM encapsulation key")?;
+        let (kem_ciphertext, pq_shared_secret) = server_ek.encapsulate();
 
         let static_secret = x25519_dalek::StaticSecret::from(self.static_secret_key.to_bytes());
-        let server_x25519_pub = x25519_dalek::PublicKey::from(*server_public.as_bytes());
-        let static_shared = static_secret.diffie_hellman(&server_x25519_pub);
+        let ephemeral_shared =
+            static_secret.diffie_hellman(&x25519_dalek::PublicKey::from(server_ephemeral));
+        let (boot_c2s, boot_s2c) =
+            crate::kdf::bootstrap_keys(ephemeral_shared.as_bytes(), pq_shared_secret.as_slice());
 
-        let stage1_ephemeral_bytes = BASE64_URL_SAFE.decode(stage1_ephemeral_b64)?;
-        if stage1_ephemeral_bytes.len() != 32 {
-            return Err("Stage 1 server ephemeral invalid length".into());
-        }
-        let mut stage1_ephemeral_array = [0u8; 32];
-        stage1_ephemeral_array.copy_from_slice(&stage1_ephemeral_bytes);
-        let stage1_ephemeral_pub = x25519_dalek::PublicKey::from(stage1_ephemeral_array);
-        let ephemeral_shared = static_secret.diffie_hellman(&stage1_ephemeral_pub);
-
-        let mut combined_secret = Vec::with_capacity(
-            static_shared.as_bytes().len() + ephemeral_shared.as_bytes().len() + kyber_ss.len()
+        // Session keys follow from the same material, so there is nothing left to agree.
+        let static_shared =
+            static_secret.diffie_hellman(&x25519_dalek::PublicKey::from(server_static));
+        let (c2s_key, s2c_key) = crate::kdf::session_keys(
+            static_shared.as_bytes(),
+            ephemeral_shared.as_bytes(),
+            pq_shared_secret.as_slice(),
         );
-        combined_secret.extend_from_slice(static_shared.as_bytes());
-        combined_secret.extend_from_slice(ephemeral_shared.as_bytes());
-        combined_secret.extend_from_slice(kyber_ss);
 
-        let hkdf = Hkdf::<Sha256>::new(Some(b"securo-v2-session"), &combined_secret);
-        let mut c2s_key = [0u8; 32];
-        let mut s2c_key = [0u8; 32];
-        hkdf.expand(b"chacha20-encryption-c2s", &mut c2s_key)
-            .map_err(|_| "HKDF expand failed")?;
-        hkdf.expand(b"chacha20-encryption-s2c", &mut s2c_key)
-            .map_err(|_| "HKDF expand failed")?;
+        // Key confirmation: proves to the server that we derived the same bootstrap key.
+        let cipher = ChaCha20Poly1305::new_from_slice(&boot_c2s)
+            .map_err(|_| "invalid bootstrap key length")?;
+        let mut nonce_bytes = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let confirmation = serde_json::json!({"protocol": "securo-v3"}).to_string();
+        let ciphertext = cipher
+            .encrypt(
+                &ChaNonce::from(nonce_bytes),
+                Payload { msg: confirmation.as_bytes(), aad: STAGE2_AAD },
+            )
+            .map_err(|_| "bootstrap encryption failed")?;
 
+        self.server_x25519_public = Some(PublicKey::from(server_static));
+        self.boot_c2s = Some(boot_c2s);
+        self.boot_s2c = Some(boot_s2c);
         self.c2s_key = Some(c2s_key);
         self.s2c_key = Some(s2c_key);
-        Ok(())
+
+        Ok(Stage2Material {
+            ml_kem_ciphertext: BASE64_URL_SAFE.encode(kem_ciphertext.as_slice()),
+            nonce: BASE64_URL_SAFE.encode(nonce_bytes),
+            ciphertext: BASE64_URL_SAFE.encode(&ciphertext),
+        })
     }
 
-    /// Get the client's static X25519 secret key
-    pub fn get_static_secret_key(&self) -> &SecretKey {
-        &self.static_secret_key
-    }
+    /// Stage 2, part two: open the server's reply and keep the temporary token.
+    pub fn finish_stage2(
+        &mut self,
+        nonce_b64: &str,
+        ciphertext_b64: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let boot_s2c = self
+            .boot_s2c
+            .ok_or("bootstrap key not derived - call verify_stage1_and_encapsulate first")?;
 
-    /// Decrypt the server's verifying key (encrypted with client's static public key)
-    pub fn decrypt_verifying_key(&self, encrypted_vk_b64: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let salsa_box = self.create_box()?;
-
-        let encrypted_bytes = BASE64_URL_SAFE.decode(encrypted_vk_b64)?;
-        
-        // The server sends: nonce (24 bytes) + ciphertext
-        if encrypted_bytes.len() < 24 {
-            return Err("Invalid encrypted verifying key length".into());
+        let nonce_bytes = BASE64_URL_SAFE.decode(nonce_b64)?;
+        let ciphertext = BASE64_URL_SAFE.decode(ciphertext_b64)?;
+        if nonce_bytes.len() != 12 {
+            return Err("invalid Stage 2 response nonce length".into());
         }
+        let mut nonce_array = [0u8; 12];
+        nonce_array.copy_from_slice(&nonce_bytes);
 
-        let nonce_bytes = &encrypted_bytes[..24];
-        let ciphertext = &encrypted_bytes[24..];
+        let cipher = ChaCha20Poly1305::new_from_slice(&boot_s2c)
+            .map_err(|_| "invalid bootstrap key length")?;
+        let plaintext = cipher
+            .decrypt(
+                &ChaNonce::from(nonce_array),
+                Payload { msg: ciphertext.as_ref(), aad: STAGE2_AAD },
+            )
+            .map_err(|_| "Stage 2 response decryption failed")?;
 
-        let mut nonce_array = [0u8; 24];
-        nonce_array.copy_from_slice(nonce_bytes);
-        let nonce = crypto_box::Nonce::from(nonce_array);
+        let response: serde_json::Value = serde_json::from_slice(&plaintext)?;
+        let temp_jwt = response
+            .get("temp_jwt")
+            .and_then(|v| v.as_str())
+            .ok_or("missing temp_jwt in Stage 2 response")?
+            .to_string();
 
-        // Decrypt
-        let plaintext = salsa_box
-            .decrypt(&nonce, ciphertext)
-            .map_err(|e| format!("Failed to decrypt verifying key: {:?}", e))?;
+        // The bootstrap keys have done their job.
+        self.boot_c2s = None;
+        self.boot_s2c = None;
+        self.set_session_id(temp_jwt.clone());
 
-        Ok(plaintext)
+        Ok(temp_jwt)
     }
 
     /// Encrypt a request with session_id sent in plaintext
@@ -370,227 +306,11 @@ impl SecuroClient {
         })
     }
 
-    /// Stage 2 - Verify server signature and prepare client keys for encryption
-    /// Verifies: sign(server_verifying_key || server_ephemeral)
-    /// Returns the ephemeral public key for use in creating the shared secret
-    pub fn verify_server_signature_stage2(
-        &mut self,
-        server_verifying_key_b64: &str,
-        server_ephemeral_b64: &str,
-        server_signature_b64: &str,
-    ) -> Result<PublicKey, Box<dyn std::error::Error>> {
-        // Decode server verifying key
-        let server_verifying_bytes = BASE64_URL_SAFE.decode(server_verifying_key_b64)?;
-        if server_verifying_bytes.len() != 32 {
-            return Err("Server verifying key invalid length".into());
-        }
-        
-        // Decode server ephemeral public key
-        let server_ephemeral_bytes = BASE64_URL_SAFE.decode(server_ephemeral_b64)?;
-        if server_ephemeral_bytes.len() != 32 {
-            return Err("Server ephemeral key invalid length".into());
-        }
-        
-        // Decode signature
-        let signature_bytes = BASE64_URL_SAFE.decode(server_signature_b64)?;
-        if signature_bytes.len() != 64 {
-            return Err("Signature invalid length".into());
-        }
-        
-        // Construct verifying key
-        let verifying_key = VerifyingKey::from_bytes(
-            (&server_verifying_bytes[..32]).try_into()?
-        )?;
-        
-        // Construct signature
-        let mut sig_array = [0u8; 64];
-        sig_array.copy_from_slice(&signature_bytes);
-        let signature = Signature::from_bytes(&sig_array);
-        
-        // Verify: sign(server_verifying_key || server_ephemeral)
-        let mut sig_message = Vec::new();
-        sig_message.extend_from_slice(&server_verifying_bytes);
-        sig_message.extend_from_slice(&server_ephemeral_bytes);
-        
-        verifying_key.verify(&sig_message, &signature)
-            .map_err(|e| format!("Server signature verification failed: {:?}", e))?;
-        
-        // Store server verifying key for later response verification
-        self.server_verifying_key = Some(verifying_key);
-        // Keep Stage 1 values so process_stage2_response can re-verify with authenticated key.
-        self.stage1_server_ephemeral_b64 = Some(server_ephemeral_b64.to_string());
-        self.stage1_server_signature_b64 = Some(server_signature_b64.to_string());
-        
-        // Construct and return ephemeral public key
-        let mut key_array = [0u8; 32];
-        key_array.copy_from_slice(&server_ephemeral_bytes);
-        Ok(PublicKey::from(key_array))
-    }
-
-    /// Stage 2 - finalize server verifying key using Kyber-authenticated payload.
-    /// Verifies HMAC, decrypts the verifying key, and stores it for all future response checks.
-    pub fn finalize_server_verifying_key_stage2(
-        &mut self,
-        encrypted_verifying_key_b64: &str,
-        verifying_key_hmac_b64: &str,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        if encrypted_verifying_key_b64.is_empty() {
-            return Err("Missing encrypted_verifying_key in stage 2 response".into());
-        }
-        if verifying_key_hmac_b64.is_empty() {
-            return Err("Missing verifying_key_hmac in stage 2 response".into());
-        }
-
-        self.verify_verifying_key_hmac(encrypted_verifying_key_b64, verifying_key_hmac_b64)?;
-        let decrypted_vk = self.decrypt_verifying_key(encrypted_verifying_key_b64)?;
-        if decrypted_vk.len() != 32 {
-            return Err("Decrypted verifying key invalid length".into());
-        }
-
-        let verifying_key = VerifyingKey::from_bytes((&decrypted_vk[..32]).try_into()?)?;
-        self.server_verifying_key = Some(verifying_key);
-        Ok(())
-    }
-
-    /// Re-verify Stage 1 signature using the authenticated server verifying key.
-    pub fn verify_stage1_signature_with_authenticated_key(
-        &self,
-        server_ephemeral_b64: &str,
-        server_signature_b64: &str,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let verifying_key = self.server_verifying_key.as_ref()
-            .ok_or("Authenticated server verifying key not set")?;
-
-        let server_ephemeral_bytes = BASE64_URL_SAFE.decode(server_ephemeral_b64)?;
-        if server_ephemeral_bytes.len() != 32 {
-            return Err("Server ephemeral key invalid length".into());
-        }
-
-        let signature_bytes = BASE64_URL_SAFE.decode(server_signature_b64)?;
-        if signature_bytes.len() != 64 {
-            return Err("Signature invalid length".into());
-        }
-
-        let mut sig_array = [0u8; 64];
-        sig_array.copy_from_slice(&signature_bytes);
-        let signature = Signature::from_bytes(&sig_array);
-
-        let mut sig_message = Vec::with_capacity(64);
-        sig_message.extend_from_slice(verifying_key.as_bytes());
-        sig_message.extend_from_slice(&server_ephemeral_bytes);
-        verifying_key.verify(&sig_message, &signature)?;
-
-        Ok(())
-    }
-
-    /// Stage 2 - Create encrypted payload with client keys
-    /// Encrypts client's verifying key and Kyber public key using server's ephemeral public key
-    /// Returns (nonce_b64, ciphertext_b64) for transmission
-    pub fn encrypt_client_keys_stage2(
-        &self,
-        server_ephemeral_pub: &PublicKey,
-    ) -> Result<(String, String), Box<dyn std::error::Error>> {
-        // Create payload with client keys
-        let client_keys_payload = serde_json::json!({
-            "client_verifying_key": self.get_verifying_key_base64(),
-            "client_kyber_public": self.get_kyber_public_base64(),
-        });
-        
-        // Create box using client's static secret + server's ephemeral public
-        let salsa_box = SalsaBox::new(server_ephemeral_pub, &self.static_secret_key);
-        
-        // Generate nonce and encrypt
-        let nonce = SalsaBox::generate_nonce(&mut OsRng);
-        let plaintext = client_keys_payload.to_string();
-        let ciphertext = salsa_box.encrypt(&nonce, plaintext.as_bytes())
-            .map_err(|_| "Client keys encryption failed")?;
-        
-        Ok((
-            BASE64_URL_SAFE.encode(&nonce[..]),
-            BASE64_URL_SAFE.encode(&ciphertext),
-        ))
-    }
-
-    /// Stage 2 - Decrypt server's stage 2 response
-    /// Decrypts response using the ephemeral shared secret
-    /// Returns the parsed response JSON
-    pub fn decrypt_stage2_response(
-        &self,
-        stage2_resp_nonce_b64: &str,
-        stage2_resp_ciphertext_b64: &str,
-        server_ephemeral_pub: &PublicKey,
-    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-        // Decode nonce and ciphertext
-        let nonce_bytes = BASE64_URL_SAFE.decode(stage2_resp_nonce_b64)?;
-        let ciphertext_bytes = BASE64_URL_SAFE.decode(stage2_resp_ciphertext_b64)?;
-        
-        if nonce_bytes.len() != 24 {
-            return Err("Invalid stage 2 response nonce length".into());
-        }
-        
-        let mut nonce_array = [0u8; 24];
-        nonce_array.copy_from_slice(&nonce_bytes);
-        let response_nonce = crypto_box::Nonce::from(nonce_array);
-        
-        // Create the same ephemeral box used to decrypt
-        let salsa_box = SalsaBox::new(server_ephemeral_pub, &self.static_secret_key);
-        
-        // Decrypt response
-        let plaintext_response = salsa_box.decrypt(&response_nonce, ciphertext_bytes.as_ref())
-            .map_err(|_| "Stage 2 response decryption failed")?;
-        
-        // Parse response JSON
-        let response_json: serde_json::Value = serde_json::from_slice(&plaintext_response)?;
-        
-        Ok(response_json)
-    }
-
-    /// Stage 2 - Extract and process temp JWT from stage 2 response.
-    /// Also decapsulates required Kyber ciphertext.
-    pub fn process_stage2_response(
-        &mut self,
-        response_json: &serde_json::Value,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        // Extract temp JWT
-        let temp_jwt = response_json.get("temp_jwt")
-            .and_then(|v| v.as_str())
-            .ok_or("Missing temp_jwt in stage 2 response")?
-            .to_string();
-        
-        // Set as session ID
-        self.set_session_id(temp_jwt.clone());
-        
-        let encrypted_verifying_key = response_json.get("encrypted_verifying_key")
-            .and_then(|v| v.as_str())
-            .ok_or("Missing encrypted_verifying_key in stage 2 response")?;
-        let verifying_key_hmac = response_json.get("verifying_key_hmac")
-            .and_then(|v| v.as_str())
-            .ok_or("Missing verifying_key_hmac in stage 2 response")?;
-
-        let kyber_ct = response_json.get("kyber_ciphertext")
-            .and_then(|v| v.as_str())
-            .ok_or("Missing kyber_ciphertext in stage 2 response")?;
-        self.decapsulate_kyber(kyber_ct)?;
-
-        self.finalize_server_verifying_key_stage2(encrypted_verifying_key, verifying_key_hmac)?;
-        let stage1_ephemeral = self.stage1_server_ephemeral_b64.as_deref()
-            .ok_or("Missing Stage 1 server ephemeral context")?;
-        let stage1_signature = self.stage1_server_signature_b64.as_deref()
-            .ok_or("Missing Stage 1 server signature context")?;
-        self.verify_stage1_signature_with_authenticated_key(stage1_ephemeral, stage1_signature)?;
-        
-        Ok(temp_jwt)
-    }
-
     /// Decrypt an encrypted response from the server
     pub fn decrypt_response(
         &self,
         response: &EncryptedResponse,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {        
-        // Always verify: skipping the check when no key is set would accept any response.
-        let verifying_key = self.server_verifying_key.as_ref()
-            .ok_or("Server verifying key not set - refusing to accept an unverified response")?;
-
         // Reconstruct the message that was signed: nonce || timestamp || ciphertext
         let mut sig_message = Vec::new();
         sig_message.extend_from_slice(response.nonce.as_bytes());
@@ -599,17 +319,9 @@ impl SecuroClient {
         sig_message.extend_from_slice(b"||");
         sig_message.extend_from_slice(response.ciphertext.as_bytes());
 
-        // Decode and verify signature
+        // Verified against the pinned identity, so a server-supplied key is never trusted.
         let signature_bytes = BASE64_URL_SAFE.decode(&response.signature)?;
-        if signature_bytes.len() != 64 {
-            return Err("Invalid signature length".into());
-        }
-
-        let mut sig_array = [0u8; 64];
-        sig_array.copy_from_slice(&signature_bytes);
-        let signature = Signature::from_bytes(&sig_array);
-
-        verifying_key.verify(&sig_message, &signature)?;
+        self.pinned.verify_ed25519(&sig_message, &signature_bytes)?;
         
         // Validate response timestamp freshness (TTL validation)
         let now = SystemTime::now()
@@ -655,8 +367,6 @@ impl SecuroClient {
     }
 }
 
-impl Default for SecuroClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+// No Default impl: a client without a pinned server identity cannot authenticate
+// anything, and silently defaulting to "trust whatever arrives" is the bug this
+// version exists to remove.

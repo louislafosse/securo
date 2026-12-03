@@ -2,3 +2,5 @@
 cert.pem
 key.pem
 database.db
+identity.key
+identity.pub

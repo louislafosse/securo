@@ -9,7 +9,9 @@ codegen-units = 1
 panic = "abort"
 strip = true
 debug = false
-# lto = "fat"
+# Fat LTO inlines across crate boundaries, which removes most function symbols a
+# hooking tool would attach to. It also makes release builds noticeably slower.
+lto = "fat"
 
 # RUSTFLAGS="-C target-cpu=native" cargo build --release
 

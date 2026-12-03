@@ -10,6 +10,7 @@ use actix_web::{
 };
 use securo::server::pin::init_rustls_config;
 use securo::server::crypto::SecuroServ;
+use securo::identity::ServerIdentity;
 use securo::tls::TlsMode;
 use std::time::Duration;
 
@@ -85,9 +86,19 @@ async fn main() -> std::io::Result<()> {
 
     tracing::info!("Database initialized");
 
+    // Long-term hybrid signing identity (Ed25519 + ML-DSA-87). Created on first run
+    // next to the binary, together with identity.pub for clients to pin. Losing or
+    // replacing identity.key locks out every client that pinned the old keys.
+    let identity = ServerIdentity::load_or_create("identity.key")
+        .expect("Failed to load or create the server identity");
+    let (pin_ed25519, pin_ml_dsa) = identity.public().to_base64();
+    tracing::info!("Clients must pin these identity keys (see securoserv/identity.pub):");
+    tracing::info!("  Ed25519:   {}", pin_ed25519);
+    tracing::info!("  ML-DSA-87: {}...{}", &pin_ml_dsa[..24], &pin_ml_dsa[pin_ml_dsa.len() - 8..]);
+
     // Create the server crypto instance with tracing logger
     let server_crypto = web::Data::from(
-        SecuroServ::new_with_verbose_housekeeping(Duration::from_secs(60))
+        SecuroServ::new_with_verbose_housekeeping(identity, Duration::from_secs(60))
     );
 
     let db_data = web::Data::new(db_pool);

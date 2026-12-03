@@ -1,15 +1,15 @@
 [package]
 name = "securo"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 authors = ["github.com/louislafosse"]
-description = "Cryptographic impl for hybrid classical-post-quantum authentication and secure communication"
+description = "Fully post-quantum authenticated channel: X25519 + ML-KEM-1024 key agreement, Ed25519 + ML-DSA-87 pinned identity, ChaCha20-Poly1305 sessions"
 license = "MIT"  # or your preferred license
 repository = "https://github.com/louislafosse/securo/tree/main/securo"
 homepage = "https://github.com/louislafosse/securo"
 documentation = "https://docs.rs/securo"
 readme = "README.md"
-keywords = ["cryptography", "kyber", "x25519", "ed25519", "tls"]
+keywords = ["cryptography", "post-quantum", "ml-kem", "ml-dsa", "tls"]
 categories = ["cryptography", "authentication"]
 
 [profile.release]
@@ -18,7 +18,9 @@ codegen-units = 1
 panic = "abort"
 strip = true
 debug = false
-# lto = "fat"
+# Fat LTO inlines across crate boundaries, which removes most function symbols a
+# hooking tool would attach to. It also makes release builds noticeably slower.
+lto = "fat"
 
 # RUSTFLAGS="-C target-cpu=native" cargo build --release
 
@@ -37,13 +39,13 @@ crypto_box = "0.9.1"
 jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"]}
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
-# NOTE: pqc_kyber 0.7 is unmaintained and carries RUSTSEC-2023-0079 (KyberSlash:
-# secret-dependent division timing in decapsulation). The drop-in fork
-# safe_pqc_kyber 0.6.3 no longer compiles on current rustc, so the real fix is a
-# move to ml-kem (FIPS 203), which changes the KEM and needs its own pass.
-pqc_kyber = { version = "0.7", features = ["kyber1024", "std"] }
+# ML-KEM-1024 (FIPS 203). Replaces pqc_kyber, which was round-3 Kyber, unmaintained
+# and subject to RUSTSEC-2023-0079 (KyberSlash timing side channel).
+ml-kem = { version = "0.3.4", features = ["getrandom"] }
 sha2 = "0.10"
 hmac = "0.12"
 webpki = { package = "rustls-webpki", version = "0.103.17" }
 chacha20poly1305 = "0.10"
 hkdf = "0.12"
+ml-dsa = "0.1.2"
+zeroize = "1.9"

@@ -1,92 +1,103 @@
-//! # Securo — Hybrid Post-Quantum Cryptographic Library
+//! # Securo: Fully Post-Quantum Authenticated Channel
 //!
-//! Securo provides cryptographic primitives for secure authentication and communication
-//! using hybrid classical + post-quantum cryptography.
+//! Securo establishes an authenticated, encrypted channel between a client and a server.
+//! Every link in the handshake has a post-quantum half, with classical crypto kept
+//! alongside it: an attacker has to break both halves, so neither a weakness in a young
+//! lattice scheme nor a quantum computer is enough on its own.
 //!
 //! ## Implementation Examples
 //!
-//! **For complete usage examples, refer to:**
-//! - [securoserv](https://github.com/louislafosse/securo/tree/main/securoserv) — Server implementation
-//! - [securoclient](https://github.com/louislafosse/securo/tree/main/securoclient) — Client implementation  
-//! - `examples/authentication.rs` — Standalone two-stage exchange example
+//! - [securoserv](https://github.com/louislafosse/securo/tree/main/securoserv): server
+//! - [securoclient](https://github.com/louislafosse/securo/tree/main/securoclient): client
+//! - `examples/authentication.rs`: the whole exchange in one process
 //!
-//! ## Core Features
+//! ## What each piece does
 //!
-//! 1. **Hybrid Key Exchange** — X25519 + Kyber-1024 (post-quantum KEM)
-//! 2. **AEAD Encryption** — ChaCha20-Poly1305 for message payloads (protocol v2)
-//! 3. **Signatures** — Ed25519 for authentication, HMAC-SHA256 for integrity
-//! 4. **Certificate Pinning** — TLS with hardcoded certificate validation
-//! 5. **Session Management** — JWT tokens with access/refresh pattern
+//! | Purpose | Classical | Post-quantum |
+//! |---|---|---|
+//! | Key agreement | X25519 (static + ephemeral) | ML-KEM-1024 (FIPS 203) |
+//! | Server authentication | Ed25519 | ML-DSA-87 (FIPS 204) |
+//! | Derivation | HKDF-SHA256, per-direction keys | |
+//! | Session AEAD | ChaCha20-Poly1305 | |
+//! | Transport | TLS 1.3 with SPKI pinning | |
 //!
 //! ## Architecture
 //!
-//! - [`server::crypto`] — Server key exchange, session encryption, token generation
-//! - [`client::crypto`] — Client key exchange, request encryption, response verification
-//! - [`server::pin`] / [`client::pin`] — TLS configuration with certificate pinning
-//! - [`tls::TlsMode`] — Certificate pinning modes (normal vs mutual-TLS)
+//! - [`identity`]: the server's long-term hybrid signing identity and the pinned public half
+//! - [`kdf`]: the one place both sides derive keys, so they cannot disagree
+//! - [`server::crypto`] / [`client::crypto`]: handshake, session encryption, tokens
+//! - [`server::pin`] / [`client::pin`]: TLS with certificate pinning
+//! - [`tls::TlsMode`]: pinning modes (normal vs mutual TLS)
 //!
 //! ## Two-Stage Key Exchange
 //!
-//! **Stage 1**: Server sends ephemeral X25519 + Ed25519 keys with HMAC stage token  
-//! **Stage 2**: Client sends encrypted keys (X25519 + Kyber), server responds with Kyber ciphertext + temp JWT
+//! **Stage 1**: the server sends its static X25519 key, a per-exchange ephemeral X25519
+//! key and a per-exchange ML-KEM-1024 encapsulation key, with Ed25519 and ML-DSA-87
+//! signatures over one transcript covering all three.
+//!
+//! **Stage 2**: the client verifies both signatures against its pinned keys, encapsulates
+//! to the authenticated ML-KEM key, and proves it derived the same bootstrap key. The
+//! server decapsulates, checks that proof, and returns a short-lived token.
 //!
 //! Security properties:
-//! - Post-quantum security via Kyber-1024
-//! - Forward secrecy from the server's per-exchange ephemeral X25519 key (see note below)
-//! - Stage binding via HMAC tokens
-//! - Separate HKDF-derived keys per direction, so responses cannot be replayed as requests
+//! - The ML-KEM secret is authenticated as well as confidential, because the client
+//!   encapsulates only to a key the pinned identity signed
+//! - Forward secrecy from the per-exchange ephemeral X25519 and ML-KEM keypairs
+//! - Stage binding through a server-held HMAC token, consumed on use so Stage 2 is one-shot
+//! - Separate HKDF-derived keys per direction, so a response cannot be replayed as a request
+//! - Key confirmation before a session exists, so a forged ML-KEM ciphertext creates nothing
 //!
 //! ## Trust anchor
 //!
-//! The Stage-1 Ed25519 signature is made with the key the server transmits in the same
-//! response, and the server generates fresh keypairs on start-up, so that signature proves
-//! key-material consistency, **not** server identity. Server authentication comes from TLS
-//! certificate pinning ([`client::pin`]); run this protocol over a pinned TLS connection.
+//! Clients pin [`identity::PinnedIdentity`] at construction and the server signs with the
+//! matching [`identity::ServerIdentity`], loaded once per deployment. Nothing a server
+//! sends can change which keys a client trusts, so an attacker who defeats TLS still
+//! cannot impersonate the server. Keep `identity.key`: replacing it locks out every
+//! client that pinned the old keys.
 //!
-//! Forward secrecy comes from the server ephemeral key combined with the client's *static*
-//! X25519 key. It holds only while that client key lives and dies with the `SecuroClient`
-//! instance; persisting it to disk removes forward secrecy.
+//! Forward secrecy holds while the client's X25519 key lives and dies with the
+//! `SecuroClient` instance. Persisting it to disk removes forward secrecy.
 //!
-//! ## Key Data Structures
+//! ## Reverse engineering
 //!
-//! ### Server Types ([`server::crypto`])
-//!
-//! - `SecuroServ` — Server crypto state
-//! - `ExchangeStage1Response` — Stage 1 response (ephemeral keys + signature + stage_token)
-//! - `ExchangeStage2Request` — Stage 2 request (encrypted client keys)
-//! - `ExchangeStage2Response` — Stage 2 response (Kyber ciphertext + temp JWT)
-//! - `TokenPair` — Access + refresh JWT tokens
-//! - `EncryptedRequest` — Client-to-server encrypted message
-//! - `EncryptedResponse` — Server-to-client encrypted message
-//!
-//! ### Client Types ([`client::crypto`])
-//!
-//! - `SecuroClient` — Client crypto state
-//! - `EncryptedRequest` — Request structure with session_id + nonce + ciphertext
-//! - `EncryptedResponse` — Response structure with signature verification
+//! Release profiles use fat LTO, `panic = "abort"` and `strip`, and the security-critical
+//! helpers are `#[inline(always)]`, so a release binary exports essentially no symbols to
+//! hook by name. That raises the cost of tampering; it does not stop an attacker who
+//! controls the process, since session keys necessarily exist in its memory. Session keys
+//! are zeroized on drop. Treat a client as untrusted and enforce authorisation server-side.
 //!
 //! ## Quick Example
 //!
 //! ```ignore
-//! // Server
-//! let server = SecuroServ::new();
+//! // Server, once per deployment
+//! let identity = ServerIdentity::load_or_create("identity.key")?;
+//! let server = SecuroServ::new(identity);
 //! let stage1 = server.perform_exchange_stage1()?;
 //! let stage2 = server.perform_exchange_stage2(request)?;
 //! let tokens = server.generate_token_pair(&session_uuid)?;
 //!
-//! // Client
-//! let mut client = SecuroClient::new();
-//! let (nonce, ciphertext) = client.encrypt_client_keys_stage2(&ephemeral_pub)?;
-//! client.process_stage2_response(&response)?;
+//! // Client, with the server's public keys compiled in
+//! let pinned = PinnedIdentity::from_pin_file(include_str!("identity.pub"))?;
+//! let mut client = SecuroClient::new(pinned);
+//! let material = client.verify_stage1_and_encapsulate(
+//!     &stage1.server_x25519_public,
+//!     &stage1.server_ephemeral_public,
+//!     &stage1.server_ml_kem_public,
+//!     &stage1.signature_ed25519,
+//!     &stage1.signature_ml_dsa,
+//! )?;
+//! let temp_jwt = client.finish_stage2(&stage2.nonce, &stage2.ciphertext)?;
 //! let encrypted = client.encrypt_request(&token, payload)?;
 //! ```
 //!
 //! ## Documentation
 //!
-//! - `/docs/SECURITY_ARCHITECTURE.md` — Cryptographic specifications
-//! - `/docs/AUTHENTICATION_ARCHITECTURE.md` — Protocol flow
-//! - `examples/authentication.rs` — Working implementation
+//! - `/docs/SECURITY_ARCHITECTURE.md`: cryptographic specifications
+//! - `/docs/AUTHENTICATION_ARCHITECTURE.md`: protocol flow
+//! - `examples/authentication.rs`: working implementation
 
+pub mod identity;
+pub mod kdf;
 pub mod logger;
 pub mod tls;
 

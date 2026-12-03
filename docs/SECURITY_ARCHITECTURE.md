@@ -3,23 +3,10 @@
 
 ## Encryption Algorithm Details
 
-### SalsaBox / XSalsa20-Poly1305 (Bootstrap AEAD)
+### ChaCha20-Poly1305 (Bootstrap and Session AEAD)
 
-```
-Encryption:
-  ciphertext = SalsaBox_encrypt(plaintext, peer_public_key, own_secret_key, nonce)
-  - Key: 32 bytes (256-bit)
-  - Nonce: 24 bytes (192-bit)
-  - Plaintext: arbitrary length
-  - Ciphertext: Same length + 16-byte authentication tag
-
-Decryption:
-  plaintext = SalsaBox_decrypt(ciphertext, peer_public_key, own_secret_key, nonce)
-  - Automatically verifies authentication tag
-  - Returns error if authentication fails (tampering detected)
-```
-
-### ChaCha20-Poly1305 (Session AEAD)
+One AEAD covers both the Stage 2 bootstrap and session traffic. The bootstrap key is
+derived from the hybrid exchange, so the bootstrap channel is already post-quantum.
 
 ```
 Encryption:
@@ -35,21 +22,32 @@ Decryption:
   - Returns error if authentication fails (tampering detected)
 ```
 
-### Ed25519 Signatures
+### Ed25519 + ML-DSA-87 Hybrid Signatures
+
+The server's pinned identity is a pair of signing keys. Stage 1 is signed with both over
+one transcript, and a client accepts it only if both verify, so forging it means breaking
+both schemes.
 
 ```
-Signing:
-  signature = Ed25519_sign(message, signing_key)
-  - Signing key: 32 bytes (256-bit)
-  - Message: arbitrary length
-  - Signature: 64 bytes
+Transcript:
+  transcript = SHA256("securo-v3-stage1" || len(static_x25519) || static_x25519
+                                         || len(ephemeral_x25519) || ephemeral_x25519
+                                         || len(ml_kem_ek) || ml_kem_ek)
+  - Every field is length-prefixed, so no two different inputs collide
+
+Ed25519:
+  Signing key 32 bytes, verifying key 32 bytes, signature 64 bytes
+  Deterministic, EUF-CMA secure, no RNG dependency at signing time
+
+ML-DSA-87 (FIPS 204, security category 5):
+  Verifying key 2592 bytes, signature 4627 bytes
 
 Verification:
-  Ed25519_verify(message, signature, verifying_key)
-  - Verifying key: 32 bytes (256-bit)
-  - Returns true/false (no exceptions)
-  - Secure against forgery (EUF-CMA)
+  Both must pass. Either failing rejects the handshake.
 ```
+
+Session responses are signed with Ed25519 only: their authenticity already rests on the
+session AEAD key, which is hybrid, and an ML-DSA signature would add ~4.6 KB per response.
 
 ### HMAC-SHA256
 
@@ -66,20 +64,24 @@ Verification:
   - Returns true only if values are identical
 ```
 
-### Kyber-1024
+### ML-KEM-1024 (FIPS 203)
+
+The client encapsulates to a per-exchange server key that the pinned identity signed, so
+the post-quantum secret is authenticated as well as confidential.
 
 ```
-Encapsulation (Server):
-  (ciphertext, shared_secret) = encaps(public_key)
-  - Public key: 1568 bytes
-  - Ciphertext: 1568 bytes (deterministic for given input)
+Encapsulation (Client, to the signed server key):
+  (ciphertext, shared_secret) = encaps(encapsulation_key)
+  - Encapsulation key: 1568 bytes
+  - Ciphertext: 1568 bytes
   - Shared secret: 32 bytes
 
-Decapsulation (Client):
-  shared_secret = decaps(ciphertext, secret_key)
-  - Secret key: 3168 bytes
+Decapsulation (Server):
+  shared_secret = decaps(ciphertext, decapsulation_key)
   - Ciphertext: 1568 bytes
-  - Shared secret: 32 bytes (same as encapsulation)
+  - Shared secret: 32 bytes
+  - Implicit rejection: a forged ciphertext returns a pseudorandom secret rather than an
+    error, so Stage 2 carries an explicit key-confirmation payload to catch it
 ```
 
 ### X25519 Diffie-Hellman
@@ -102,26 +104,39 @@ Shared Secret:
 
 | Operation | Algorithm | Keys/Parameters | Purpose |
 |-----------|-----------|-----------------|---------|
-| **Stage-1 Server Auth** | Ed25519 | server_signing_key | Signs `server_verifying_key \|\| server_ephemeral_public` |
-| **Stage-2 Bootstrap Encryption** | SalsaBox (XSalsa20Poly1305) | client_static_sk, server_ephemeral_pk, nonce(24) | Protect Stage-2 request/response payloads |
-| **Initial KEM** | Kyber-1024 | client_kyber_pk | Post-quantum shared secret contribution |
-| **Static DH** | X25519 | client_static_sk, server_static_pk | Classical shared secret contribution |
-| **Key Derivation** | HKDF-SHA256 | IKM=`x25519_shared \|\| kyber_ss`, salt=`securo-v2-session`, info=`chacha20-encryption` | Derive 32-byte session key |
-| **Stage-2 Key Auth** | HMAC-SHA256 | kyber_shared_secret | Authenticate `encrypted_verifying_key` |
+| **Stage-1 Server Auth** | Ed25519 + ML-DSA-87 | pinned identity keys | Signs the transcript over all three Stage-1 keys |
+| **Post-Quantum KEM** | ML-KEM-1024 | per-exchange server keypair, signed in Stage 1 | Authenticated post-quantum secret |
+| **Ephemeral DH** | X25519 | client_static_sk, server_ephemeral_pk | Forward secrecy |
+| **Static DH** | X25519 | client_static_sk, server_static_pk | Second independent classical secret |
+| **Bootstrap Derivation** | HKDF-SHA256 | IKM=`ephemeral_dh \|\| ml_kem_ss`, salt=`securo-v3-bootstrap`, info=`bootstrap-c2s` / `bootstrap-s2c` | Stage-2 keys, per direction |
+| **Session Derivation** | HKDF-SHA256 | IKM=`static_dh \|\| ephemeral_dh \|\| ml_kem_ss`, salt=`securo-v3-session`, info=`session-c2s` / `session-s2c` | Session keys, per direction |
+| **Stage-2 Key Confirmation** | ChaCha20Poly1305 | bootstrap_c2s, nonce(12), AAD=`securo-v3-stage2` | Proves the peer derived the same hybrid secret |
+| **Stage Binding** | HMAC-SHA256 | server `jwt_secret` | `stage_token`, consumed on use |
 | **Token Sign** | HMAC-SHA256 | server `jwt_secret` | Signs JWTs (`exchange`/`access`/`refresh`) |
-| **Request Encryption** | ChaCha20Poly1305 | session_key, nonce(12) | Encrypt request payload |
-| **Response Encryption** | ChaCha20Poly1305 | session_key, nonce(12) | Encrypt response payload |
-| **Response Auth** | Ed25519 | server_signing_key | Signs `nonce_b64 \|\| "||" \|\| ciphertext_b64` |
+| **Request Encryption** | ChaCha20Poly1305 | session c2s key, nonce(12), AAD=timestamp | Encrypt request payload |
+| **Response Encryption** | ChaCha20Poly1305 | session s2c key, nonce(12), AAD=timestamp | Encrypt response payload |
+| **Response Auth** | Ed25519 | pinned identity key | Signs `nonce_b64 \|\| "||" \|\| ciphertext_b64` |
 
+Every HKDF input is length-prefixed, so no reordering or re-splitting of the inputs can
+produce the same key material.
 
 ### Why This Stack?
 
-- **X25519**: Fast, secure, well-audited classical DH
-- **Kyber-1024**: NIST-standardized post-quantum KEM (harvest-now-decrypt-later resistant)
-- **Ed25519**: Deterministic signatures, no RNG failures
-- **SalsaBox (XSalsa20-Poly1305)**: Secure bootstrap encryption for Stage 2 key exchange
-- **ChaCha20-Poly1305**: Fast AEAD for session traffic after Stage 2 finalization
-- **Certificate Pinning**: Prevents CA compromises
+Each job is done by a classical algorithm and a post-quantum one together. Breaking the
+protocol means breaking both halves of the same pair.
+
+- **X25519**: fast, well-audited classical DH, used for two independent legs
+- **ML-KEM-1024**: NIST-standardised post-quantum KEM (FIPS 203), the confidentiality hedge
+- **Ed25519**: deterministic signatures, no RNG dependency
+- **ML-DSA-87**: NIST-standardised post-quantum signatures (FIPS 204), the authentication hedge
+- **ChaCha20-Poly1305**: one AEAD for bootstrap and session traffic, keyed from the hybrid secret
+- **HKDF-SHA256**: one shared derivation module, so client and server cannot disagree
+- **Key Pinning**: the trust anchor is a long-term identity the server cannot talk a client out of
+- **Certificate Pinning**: defence in depth under the protocol, so a CA compromise is not enough
+
+The post-quantum halves are young. ML-KEM and ML-DSA are standardised but their Rust
+implementations have far less review than curve25519, which is the reason for keeping the
+classical half rather than going post-quantum only.
 
 ---
 
@@ -130,7 +145,7 @@ Shared Secret:
 ### Routes Details
 
 #### `GET /api/exchange/stage1`
-**Server initiates key exchange — returns ephemeral keys**
+**Server speaks first, offering signed keys**
 
 **Request:**
 - Empty body (no authentication required)
@@ -138,34 +153,39 @@ Shared Secret:
 **Response:**
 | Field | Type | Purpose |
 |-------|------|---------|
-| `server_x25519_public` | string | Server's static X25519 public key for session identification |
-| `server_verifying_key` | string | Server's Ed25519 key for verifying all future signatures |
-| `server_ephemeral_public` | string | Ephemeral X25519 key for shared secret derivation |
-| `server_signature` | string | Ed25519 signature proving server identity |
-| `stage_token` | string | HMAC token binding Stage 2 to this Stage 1 — prevents MITM between stages |
+| `server_x25519_public` | string | Server's X25519 key for the static DH leg |
+| `server_ephemeral_public` | string | Per-exchange X25519 key, for forward secrecy |
+| `server_ml_kem_public` | string | Per-exchange ML-KEM-1024 encapsulation key (1568 bytes) |
+| `signature_ed25519` | string | Ed25519 signature over the transcript of all three keys |
+| `signature_ml_dsa` | string | ML-DSA-87 signature over the same transcript |
+| `stage_token` | string | HMAC handle for the server-side state, consumed by Stage 2 |
+
+The client verifies both signatures against its pinned copies of the identity keys. No
+key in this response is trusted until both pass, and nothing here can change which
+identity the client trusts.
 
 ---
 
 #### `POST /api/exchange/stage2`
-**Client sends encrypted keys — completes key agreement**
+**Client encapsulates to the authenticated key and confirms**
 
 **Request:**
 | Field | Type | Purpose |
 |-------|------|---------|
-| `stage_token` | string | From Stage 1 response — retrieves ephemeral secret securely server-side |
-| `client_public_key_b64` | string | Client's static X25519 public key — plaintext for session UUID |
-| `nonce` | string | Base64 24 random bytes for SalsaBox (XSalsa20-Poly1305) encryption |
-| `ciphertext` | string | Base64 encrypted credentials: `client_verifying_key` + `client_kyber_public` |
+| `stage_token` | string | From Stage 1, consumed here so Stage 2 is one-shot |
+| `client_public_key_b64` | string | Client's static X25519 public key, in the clear for the DH legs |
+| `ml_kem_ciphertext` | string | Base64 ML-KEM-1024 ciphertext (1568 bytes) |
+| `nonce` | string | Base64 12 random bytes |
+| `ciphertext` | string | Key confirmation under the bootstrap key, AAD `securo-v3-stage2` |
 
-**Response:** *(encrypted with shared secret from ephemeral ECDH)*
+**Response:** *(encrypted under the server-to-client bootstrap key)*
 | Field | Type | Purpose |
 |-------|------|---------|
-| `encrypted_verifying_key` | string | Server's Ed25519 key encrypted with shared secret |
-| `verifying_key_hmac` | string | HMAC-SHA256 authentication — detects tampering |
-| `kyber_ciphertext` | string | Kyber-1024 encapsulated secret for post-quantum security |
-| `temp_jwt` | string | Temporary JWT valid 10 minutes — use only for `/api/auth` |
-| `token_type` | string | `Bearer` |
-| `expires_in` | number | `600` seconds |
+| `nonce` | string | Base64 12 random bytes |
+| `ciphertext` | string | Encrypted `temp_jwt`, `token_type` and `expires_in` |
+
+The temporary JWT is valid 10 minutes and accepted only by `/api/auth`. Decrypting this
+response is itself proof the server holds the ML-KEM decapsulation key it signed.
 
 ---
 
@@ -197,7 +217,7 @@ Shared Secret:
 | Endpoint | Method | Auth | Encryption | Purpose |
 |----------|--------|------|-----------|---------|
 | `/api/exchange/stage1` | GET | No | Plain JSON | Server initiates key exchange |
-| `/api/exchange/stage2` | POST | No | SalsaBox (24-byte nonce) | Client responds to stage 1 |
+| `/api/exchange/stage2` | POST | No | ChaCha20Poly1305 (bootstrap key) | Client completes key agreement |
 | `/api/auth` | POST | exchange/access token | ChaCha20Poly1305 | Client authenticates with license |
 | `/api/unauth` | POST | access_token | ChaCha20Poly1305 | Client logs out (session deleted) |
 | `/api/refresh` | POST | refresh_token | ChaCha20Poly1305 | Client refreshes access token |
@@ -214,17 +234,27 @@ Shared Secret:
 ## Security Features
 
 ### Cryptographic Protections
-- **Server-Key Authentication in Stage 2**: `verifying_key_hmac` (Kyber-derived) authenticates `encrypted_verifying_key`
-- **MITM Hardening**: Client re-verifies Stage-1 signature after installing Stage-2 authenticated verifying key
-- **TLS Signature Verification**: Certificate signatures validated using webpki (ECDSA, Ed25519, RSA-PKCS#1 and RSA-PSS)
-- **Forward Secrecy**: Server ephemeral X25519 key per exchange, kept server-side and never transmitted.
-  The client side of that exchange is its *static* X25519 key, so forward secrecy holds only while
-  that key stays in memory for the lifetime of one `SecuroClient`. Persisting it to disk removes it.
-- **Directional Session Keys**: HKDF derives separate client->server and server->client keys, so a
-  server response cannot be replayed back to the server as a request
-- **Post-Quantum KEM**: Kyber-1024 for harvest-now-decrypt-later resilience
+- **Pinned Hybrid Identity**: clients pin Ed25519 + ML-DSA-87 public keys at construction. Both
+  signatures must verify, so an attacker who defeats TLS still cannot impersonate the server, and
+  a quantum attacker cannot either. There is no trust-on-first-use path and no way for a server to
+  nominate the key a client should trust.
+- **Authenticated Post-Quantum Secret**: the client encapsulates only to an ML-KEM key covered by
+  those signatures, so the post-quantum secret is authenticated rather than merely confidential
+- **Key Confirmation**: Stage 2 carries a payload under the bootstrap key, which catches a forged
+  ML-KEM ciphertext that implicit rejection would otherwise turn into a silent mismatch
+- **One-Shot Stage 2**: the pending exchange is removed when Stage 2 is received, so it cannot be replayed
+- **TLS Signature Verification**: certificate signatures validated using webpki (ECDSA, Ed25519,
+  RSA-PKCS#1 and RSA-PSS). TLS 1.3 forbids PKCS#1 v1.5 in CertificateVerify, so an RSA certificate
+  always takes the RSA-PSS path.
+- **Forward Secrecy**: per-exchange ephemeral X25519 and ML-KEM keypairs, both discarded with the
+  pending exchange. The client side is its *static* X25519 key, so forward secrecy holds only while
+  that key lives with one `SecuroClient`. Persisting it to disk removes it.
+- **Directional Keys**: HKDF derives separate client->server and server->client keys for both the
+  bootstrap and the session, so a server response cannot be replayed back as a request
 - **End-to-End Session Encryption**: ChaCha20-Poly1305 (AEAD) with validated 12-byte nonces
-- **Cryptographic Session Binding**: stage_token + hybrid key derivation bind Stage 1, Stage 2, and session traffic
+- **Cryptographic Session Binding**: stage_token plus hybrid derivation bind Stage 1, Stage 2 and
+  session traffic
+- **Zeroized Key Material**: session and bootstrap keys are wiped on drop
 
 ### Session Security
 - **Certificate Pinning**: Hardcoded certificate validation with full signature verification
@@ -242,6 +272,21 @@ Shared Secret:
 
 ---
 
+## Binary Hardening
+
+Release profiles use fat LTO, `panic = "abort"`, `strip` and a single codegen unit, and
+the security-critical helpers in `kdf` and `identity` are `#[inline(always)]`. A release
+client exports one symbol and keeps about 170 in total, none of them named after a Securo
+function, so there is nothing for a symbol-based hooking tool to attach to by name. The
+example client also masks its embedded pin, which keeps the key out of `strings` output
+and out of a search for a known key.
+
+These measures raise the cost of tampering. They do not stop an attacker who controls the
+process: session keys necessarily exist in its memory, and a patient analyst can read the
+unmasking loop. Treat every client as untrusted and enforce authorisation server-side.
+
+---
+
 ## References & Resources
 
 ### Cryptographic Algorithms & Security Standards
@@ -250,9 +295,10 @@ Shared Secret:
 |-----------|-----------|----------|
 | **X25519** | [RFC 7748](https://tools.ietf.org/html/rfc7748) | Elliptic Curve Diffie-Hellman key agreement |
 | **Ed25519** | [RFC 8032](https://tools.ietf.org/html/rfc8032) | Digital signatures, server identity verification |
-| **Kyber-1024** | [NIST FIPS 203](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.203.pdf) | Post-quantum key encapsulation mechanism |
-| **XSalsa20-Poly1305 / SalsaBox** | [NaCl Documentation](https://nacl.cr.yp.to/secretbox.html) | Stage-2 bootstrap encryption |
-| **ChaCha20-Poly1305** | [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439) | Session AEAD encryption |
+| **ML-KEM-1024** | [NIST FIPS 203](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.203.pdf) | Post-quantum key encapsulation mechanism |
+| **ML-DSA-87** | [NIST FIPS 204](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf) | Post-quantum digital signatures |
+| **HKDF** | [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869) | Key derivation with domain separation |
+| **ChaCha20-Poly1305** | [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439) | Bootstrap and session AEAD |
 | **SHA-256** | [FIPS 180-4](https://nvlpubs.nist.gov/nistpubs/FIPS/FIPS180-4.pdf) | Cryptographic hashing |
 | **HMAC-SHA256** | [RFC 2104](https://tools.ietf.org/html/rfc2104) | Message authentication codes |
 | **Certificate Pinning Guide** | [Certificate and Public Key Pinning](https://owasp.org/www-community/controls/Certificate_and_Public_Key_Pinning) | Security Analysis |
@@ -264,7 +310,8 @@ Shared Secret:
 |---------|----------|---------|------|
 | **Rustls** | Rust | TLS 1.3 implementation | [github.com/rustls/rustls](https://github.com/rustls/rustls) |
 | **curve25519-dalek** | Rust | X25519 & Ed25519 cryptography | [github.com/dalek-cryptography/curve25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) |
-| **CryptoBox** | Rust | SalsaBox/XSalsa20-Poly1305 bootstrap channel | [github.com/RustCrypto/nacl-compat/tree/master/crypto_box](https://github.com/RustCrypto/nacl-compat/tree/master/crypto_box) |
+| **ml-kem** | Rust | ML-KEM-1024 (FIPS 203) | [github.com/RustCrypto/KEMs/tree/master/ml-kem](https://github.com/RustCrypto/KEMs/tree/master/ml-kem) |
+| **ml-dsa** | Rust | ML-DSA-87 (FIPS 204) | [github.com/RustCrypto/signatures/tree/master/ml-dsa](https://github.com/RustCrypto/signatures/tree/master/ml-dsa) |
 | **chacha20poly1305** | Rust | Session AEAD encryption/decryption | [github.com/RustCrypto/AEADs/tree/master/chacha20poly1305](https://github.com/RustCrypto/AEADs/tree/master/chacha20poly1305) |
 | **jsonwebtoken** | Rust | JWT creation & validation | [github.com/Keats/jsonwebtoken](https://github.com/Keats/jsonwebtoken) |
 | **actix-web** | Rust | Web framework | [actix.rs](https://actix.rs/) |

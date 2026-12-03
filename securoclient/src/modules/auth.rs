@@ -1,29 +1,22 @@
 use securo::client::crypto::{EncryptedResponse, SecuroClient};
 
-#[allow(dead_code)]
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct ExchangeRequest {
-    pub client_public_key: String,
-    pub client_ephemeral_public: String,
-    pub client_verifying_key: String,
-    pub client_kyber_public: String,      // POST-QUANTUM: Kyber-1024 public key
-}
-
-/// Stage 1 response from server
+/// Stage 1 response from server: every key here is covered by both signatures.
 #[derive(serde::Deserialize, Debug)]
 pub struct ExchangeStage1Response {
     pub server_x25519_public: String,
-    pub server_verifying_key: String,
     pub server_ephemeral_public: String,
-    pub server_signature: String,
-    pub stage_token: String,            // HMAC token binding Stage 1 to Stage 2
+    pub server_ml_kem_public: String,
+    pub signature_ed25519: String,
+    pub signature_ml_dsa: String,
+    pub stage_token: String,
 }
 
-/// Stage 2 request - Client sends encrypted keys
+/// Stage 2 request: ML-KEM encapsulation plus bootstrap key confirmation.
 #[derive(serde::Serialize)]
 pub struct ExchangeStage2Request {
-    pub stage_token: String,            // HMAC token from Stage 1 response - prevents session fixation
+    pub stage_token: String,
     pub client_public_key_b64: String,
+    pub ml_kem_ciphertext: String,
     pub nonce: String,
     pub ciphertext: String,
 }
@@ -35,16 +28,11 @@ pub struct ExchangeStage2Response {
     pub ciphertext: String,
 }
 
+/// What the client keeps after a completed exchange.
 #[allow(dead_code)]
-#[derive(serde::Deserialize, Debug)]
+#[derive(Debug)]
 pub struct ExchangeResponse {
-    pub server_public_key: String,
-    pub server_ephemeral_public: String,
-    pub server_signature: String,
-    pub encrypted_verifying_key: String,
-    pub verifying_key_hmac: String,       // HMAC-SHA256 of encrypted_verifying_key using Kyber shared secret
-    pub kyber_ciphertext: String,         // POST-QUANTUM: Kyber-1024 encapsulated secret
-    pub temp_jwt: String,              // 10-minute temporary JWT for auth phase
+    pub temp_jwt: String,
     pub token_type: String,
     pub expires_in: u64,
 }
@@ -81,96 +69,53 @@ pub async fn exchange_keys_stage1(
     Ok(stage1_resp)
 }
 
-/// Client sends encrypted keys and completes key agreement
+/// Client verifies Stage 1 against its pinned identity, encapsulates, and completes.
 pub async fn exchange_keys_stage2(
     client: &reqwest::Client,
     crypto: &mut SecuroClient,
     stage1_response: ExchangeStage1Response,
 ) -> Result<ExchangeResponse, Box<dyn std::error::Error>> {
-    tracing::info!("Exchange Stage 2: Sending encrypted client keys...");
-    
-    // Set server's X25519 public key (for regular encryption after exchange)
-    crypto.set_server_public_key(&stage1_response.server_x25519_public)?;
-    
-    // CRYPTO: Verify server signature and extract ephemeral public key
-    let server_ephemeral_pub = crypto.verify_server_signature_stage2(
-        &stage1_response.server_verifying_key,
-        &stage1_response.server_ephemeral_public,
-        &stage1_response.server_signature,
-    )?;
-    tracing::info!("Server signature verified");
+    tracing::info!("Exchange Stage 2: verifying pinned identity and encapsulating...");
 
-    // CRYPTO: Encrypt client keys using server's ephemeral public key
-    let (nonce_b64, ciphertext_b64) = crypto.encrypt_client_keys_stage2(&server_ephemeral_pub)?;
-    
-    // For Stage 2, send client keys back to server
-    // The server will decrypt using its stored ephemeral secret from Stage 1
+    // CRYPTO: both signatures must verify against the compiled-in identity keys, then
+    // we encapsulate to the ML-KEM key they cover. A MITM cannot pass this step.
+    let material = crypto.verify_stage1_and_encapsulate(
+        &stage1_response.server_x25519_public,
+        &stage1_response.server_ephemeral_public,
+        &stage1_response.server_ml_kem_public,
+        &stage1_response.signature_ed25519,
+        &stage1_response.signature_ml_dsa,
+    )?;
+    tracing::info!("Server identity verified (Ed25519 + ML-DSA-87)");
+
     let stage2_req = ExchangeStage2Request {
-        stage_token: stage1_response.stage_token,  // Include stage_token to bind Stage 1 to Stage 2
+        stage_token: stage1_response.stage_token,
         client_public_key_b64: crypto.get_public_key_base64(),
-        nonce: nonce_b64,
-        ciphertext: ciphertext_b64,
+        ml_kem_ciphertext: material.ml_kem_ciphertext,
+        nonce: material.nonce,
+        ciphertext: material.ciphertext,
     };
-    
+
     let resp = client
         .post("https://127.0.0.1:8443/api/exchange/stage2")
         .json(&stage2_req)
         .send()
         .await?;
-    
+
     if !resp.status().is_success() {
-        let error_msg = format!("Exchange Stage 2 failed: Status {}", resp.status());
+        let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        tracing::error!("{} - {}", error_msg, body);
-        return Err(error_msg.into());
+        tracing::error!("Exchange Stage 2 failed: Status {} - {}", status, body);
+        return Err(format!("Exchange Stage 2 failed: Status {status}").into());
     }
-    
+
     let stage2_resp: ExchangeStage2Response = resp.json().await?;
-    
-    // CRYPTO: Decrypt stage 2 response using the ephemeral shared secret
-    let response_json = crypto.decrypt_stage2_response(
-        &stage2_resp.nonce,
-        &stage2_resp.ciphertext,
-        &server_ephemeral_pub,
-    )?;
+    let temp_jwt = crypto.finish_stage2(&stage2_resp.nonce, &stage2_resp.ciphertext)?;
 
-    // CRYPTO: Extract temp JWT and process response (including Kyber decapsulation)
-    let temp_jwt = crypto.process_stage2_response(&response_json)?;
-
-    let encrypted_verifying_key = response_json.get("encrypted_verifying_key")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let verifying_key_hmac = response_json.get("verifying_key_hmac")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    
-    // Extract Kyber ciphertext for response display/logging
-    let kyber_ciphertext = response_json.get("kyber_ciphertext")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let expires_in = response_json.get("expires_in")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(600);
-
-    let token_type = response_json.get("token_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Bearer")
-        .to_string();
-    
     Ok(ExchangeResponse {
-        server_public_key: stage1_response.server_x25519_public,
-        server_ephemeral_public: stage1_response.server_ephemeral_public,
-        server_signature: stage1_response.server_signature,
-        encrypted_verifying_key,
-        verifying_key_hmac,
-        kyber_ciphertext,
         temp_jwt,
-        token_type,
-        expires_in,
+        token_type: "Bearer".to_string(),
+        expires_in: 600,
     })
 }
 

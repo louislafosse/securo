@@ -8,7 +8,37 @@ mod modules {
 }
 
 use securo::client::crypto::SecuroClient;
+use securo::identity::PinnedIdentity;
 use securo::tls::TlsMode;
+
+/// The pinned keys are the obvious target: find the base64 in the binary, swap in your
+/// own, and the client trusts your proxy. Masking keeps them out of `strings` output and
+/// out of a search for the known key, which is what automated patching relies on.
+/// Anyone who reads this loop defeats it in minutes. It raises cost, it does not stop an
+/// analyst, and nothing here protects a process the attacker already controls.
+const PIN_MASK: [u8; 8] = [0x9e, 0x37, 0x79, 0xb9, 0x7f, 0x4a, 0x7c, 0x15];
+const PIN_PLAIN: &[u8] = include_bytes!("../../securoserv/identity.pub");
+const PIN_MASKED: [u8; PIN_PLAIN.len()] = {
+    let mut out = [0u8; PIN_PLAIN.len()];
+    let mut i = 0;
+    while i < PIN_PLAIN.len() {
+        out[i] = PIN_PLAIN[i] ^ PIN_MASK[i % PIN_MASK.len()];
+        i += 1;
+    }
+    out
+};
+
+/// Rebuild the pin at the call site. Inlined so there is no single function to hook.
+#[inline(always)]
+fn server_pin() -> String {
+    let mut buf = PIN_MASKED;
+    let mut i = 0;
+    while i < buf.len() {
+        buf[i] ^= PIN_MASK[i % PIN_MASK.len()];
+        i += 1;
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -72,7 +102,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     tracing::info!("Test 2: Performing two-stage secure key exchange...");
-    let mut crypto = SecuroClient::new();
+    // Pinned at construction: nothing the server sends can change who we trust.
+    let pinned = PinnedIdentity::from_pin_file(&server_pin())?;
+    let mut crypto = SecuroClient::new(pinned);
     
     let stage1_response = modules::auth::exchange_keys_stage1(&client).await?;
     tracing::info!("✅ Stage 1: Received server ephemeral key");
